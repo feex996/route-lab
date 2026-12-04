@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' data:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://a.tile.openstreetmap.fr https://tile.openstreetmap.de https://tile.openstreetmap.org; connect-src 'self'; object-src 'none'; base-uri 'none'">
+<title>轨迹模拟器</title>
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="app.css">
+<script defer src="vendor/leaflet.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<main class="shell">
+<header class="header"><span class="brand-icon" aria-hidden="true">⌁</span><div class="brand"><h1>轨迹模拟器</h1><span>GPS ROUTE LAB</span></div><button id="setup" class="quiet">使用设置</button></header>
+<div id="preview-note" class="preview" hidden>浏览器预览：仅显示路线动画或定点标记，不输出系统定位。</div>
+<button id="authorization" class="authorization"><span class="dot"></span><span id="auth-text">检查模拟定位授权…</span><span class="arrow">›</span></button>
+<div id="message" class="message" role="status" hidden></div>
+<div class="mode-tabs" role="group" aria-label="路线与虚拟起点"><button id="mode-route" aria-pressed="true">画跑步路线</button><button id="mode-fixed" aria-pressed="false">选择虚拟起点</button></div>
+<section class="card map-card">
+<div class="section-head"><h2 id="map-title">规划路线</h2><span id="point-count" class="tag">0 个途经点</span></div>
+<div class="map-wrap"><div id="map" aria-label="路线地图，点按添加途经点"></div><div class="map-badge" id="map-label">示例地图位置 · 北京</div></div>
+<div class="map-status-row"><span id="tile-status" role="status">道路地图加载中…</span><div><button id="retry-map" class="text-button">重试</button><button id="switch-map" class="text-button">换地图</button></div></div>
+<div class="location-readout" aria-live="polite"><div class="location-title"><span class="blue-dot"></span><strong>真实位置</strong><span id="location-status">尚未定位</span></div><div id="real-coordinates" class="location-coordinates">纬度 —　经度 —</div><div class="location-meta"><span id="location-accuracy">点击“定位”获取当前位置</span><div><button id="set-start-real" class="text-button" disabled>起点设为蓝点</button><button id="center-real" class="text-button" disabled>回到蓝点</button></div></div></div>
+<div id="fixed-controls" class="fixed-controls" hidden><div class="location-title"><span class="target-dot"></span><strong>虚拟起点 / 定点目标</strong><span id="fixed-status">尚未选点</span></div><p id="fixed-coordinates" class="location-coordinates">点按地图选择虚拟起点</p><div class="fixed-fields"><label>纬度<input id="fixed-latitude" type="text" inputmode="decimal" placeholder="例如 39.992800" aria-label="目标 WGS84 纬度"></label><label>经度<input id="fixed-longitude" type="text" inputmode="decimal" placeholder="例如 116.389000" aria-label="目标 WGS84 经度"></label></div><div class="fixed-tools"><button id="apply-fixed-coordinates" class="secondary">定位此坐标</button><button id="center-fixed" class="text-button" disabled>回到目标点</button></div><button id="draw-from-fixed" class="primary new-route" disabled aria-describedby="new-route-help">从此点画跑步路线</button><p id="new-route-help" class="hint">将清空原路线，以此点新建跑步路线，再点地图添加后续点。仅画路线无需模拟定位授权；也可先应用模拟位置并保持起点。</p></div>
+<div id="route-start-tools" class="route-start-tools"><button id="select-virtual-start" class="text-button">选择虚拟起点 →</button><span>先选起点，再画一条新路线</span></div>
+<div id="virtual-start-readout" class="virtual-start-readout" hidden><div class="location-title"><span class="target-dot"></span><strong>虚拟跑步起点</strong><button id="center-virtual" class="text-button">回到起点</button></div><div id="virtual-start-coordinates" class="location-coordinates"></div><p>橙色“起”标记为路线首点；蓝点仍是真实测量位置。</p></div>
+<p id="map-hint" class="hint">先到“选择虚拟起点”选任意位置，再点“从此点画跑步路线”，然后在地图上添加后续点。</p>
+<div class="map-tools"><button id="locate">◎ 定位</button><button id="sample">示例环线</button><button id="import">导入 GPX</button><button id="coordinates">输入坐标</button></div>
+<div id="route-edit-row" class="edit-row"><label class="switch-label"><input id="closed" type="checkbox" checked> 闭合路线</label><div><button id="undo" class="text-button">撤销</button><button id="clear" class="text-button danger">清空</button></div></div>
+</section>
+<section id="plan-card" class="card plan-card">
+<div class="section-head"><h2>运行计划</h2><button id="export" class="text-button">导出 GPX ↗</button></div>
+<div class="fields"><label>目标平均配速 <span>分:秒 / 公里</span><div class="pace-control"><button id="pace-faster" aria-label="每公里加快15秒">−</button><input id="pace" type="text" value="6:00" inputmode="decimal" aria-label="配速，分冒号秒"><button id="pace-slower" aria-label="每公里放慢15秒">+</button></div></label><label>圈数 <span>闭合路线可多圈</span><input id="laps" type="number" min="1" max="100" step="1" value="1"></label></div>
+<label class="delay-control" for="start-delay">起跑延迟 <span>秒 / 0 立即 · 起跑前保持虚拟起点</span><input id="start-delay" type="number" min="0" max="300" step="1" value="6"></label>
+<label class="variation-control" for="pace-variation">平滑配速波动 <span id="variation-value">±8% · 全程平均仍按目标配速</span><input id="pace-variation" type="range" min="0" max="20" step="2" value="8"></label>
+ <div class="plan-metrics"><div><span>计划距离</span><strong id="planned-distance">0.00 <small>km</small></strong></div><div><span>预计跑动用时</span><strong id="planned-duration">—</strong></div></div><p id="planned-delay" class="hint">另加起跑延迟 6 秒，不计入跑动用时。</p>
+</section>
+<section id="running-card" class="card running-card" hidden>
+<div class="section-head"><h2 id="running-title">正在模拟定位</h2><span id="run-badge" class="tag live">运行中</span></div>
+<div id="run-countdown" class="run-countdown" role="status" aria-live="polite" hidden></div>
+<div class="run-metrics"><div id="distance-metric"><span>已行进 / km</span><strong id="run-distance">0.00</strong></div><div><span id="run-time-label">有效运行时间</span><strong id="run-time">00:00</strong></div></div>
+<progress id="progress" max="1" value="0" aria-label="路线进度"></progress>
+<div id="current-coordinates" class="coordinate-line">等待首次定位输出</div>
+<div id="run-pace" class="coordinate-line">目标平均配速 6:00 / 公里</div>
+<div id="run-average" class="coordinate-line">等待运行数据</div>
+</section>
+<p class="footnote">使用 Android 标准模拟定位，其他 App 也可能读到。是否接受数据由目标应用决定。</p>
+<div class="actions"><button id="start" class="primary">开始跑步（延迟6秒）</button><div id="run-actions" class="run-actions" hidden><button id="pause" class="primary">暂停</button><button id="stop" class="stop">停止</button></div><p id="action-hint">停止或完成路线后，移除模拟定位。</p></div>
+</main>
+<dialog id="setup-dialog"><div class="dialog-head"><h2>开始前，设置一次</h2><button id="close-setup" class="close" aria-label="关闭">×</button></div><ol class="setup-steps"><li><strong>打开开发者选项</strong><p>通常在“设置 → 关于手机”连续点按版本号启用，各品牌路径可能不同。</p></li><li><strong>选择模拟定位应用</strong><p>找到“模拟位置信息应用”，选择“轨迹模拟器”。无需开启 USB 调试。</p><button id="developer-settings" class="secondary">打开开发者选项 ↗</button></li><li><strong>打开系统定位</strong><p>允许本应用使用精确位置，建议允许通知以便随时停止。</p><button id="location-settings" class="secondary">打开定位设置 ↗</button></li><li><strong>选虚拟起点，再画新路线</strong><p>在“选择虚拟起点”点地图、拖动橙色标记或输入 WGS84 坐标。点“从此点画跑步路线”会清空原路线并固定首点，再添加后续点。也可先“应用模拟位置”保持起点，再画路线并开始跑步。默认起跑延迟 6 秒，可改为 0–300 秒；倒计时支持暂停。“停止”结束输出，定位恢复需系统重新获取位置。</p></li></ol><div class="notice">本 App 保留系统模拟定位标记，尚未验证“理想体育”是否读取或接受。</div></dialog>
+<dialog id="coordinates-dialog"><div class="dialog-head"><h2>输入路线坐标</h2><button id="close-coordinates" class="close" aria-label="关闭">×</button></div><p class="hint">每行一个 WGS84 坐标，顺序为“纬度,经度”。输入会替换当前路线。至少 2 个不同点。</p><textarea id="coordinate-input" rows="8" spellcheck="false" placeholder="39.992800,116.389000&#10;39.994000,116.390000"></textarea><p id="coordinate-error" class="inline-error" role="status"></p><button id="apply-coordinates" class="primary">应用路线</button></dialog>
+</body>
+</html>

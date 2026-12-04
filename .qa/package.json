@@ -1,0 +1,1 @@
+{"private":true,"type":"commonjs","scripts":{"test":"node ../tests/ui-test.cjs"},"devDependencies":{"linkedom":"0.18.15"}}

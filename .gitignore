@@ -1,0 +1,33 @@
+# Android build outputs and signing material
+/build/
+/.signing/
+*.apk
+*.apks
+*.aab
+*.idsig
+*.p12
+*.jks
+*.keystore
+
+# Local test/build artifacts
+/tests/classes/
+/tests/__pycache__/
+/__pycache__/
+/.qa/node_modules/
+/.qa/browsers/
+/.qa/*.png
+/.qa/*.jpg
+*.class
+*.pyc
+
+# Local editor, OS and environment files
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db
+.env
+.env.*
+*.log
+
+# Generated release archives
+*source.zip

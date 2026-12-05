@@ -3,7 +3,22 @@
   const $ = id => document.getElementById(id);
   const bridge = window.Android || null;
   const R = 6371008.8;
-  const editIds = ['locate', 'sample', 'import', 'coordinates', 'closed', 'pace', 'laps', 'pace-variation', 'start-delay', 'set-start-real', 'pace-faster', 'pace-slower'];
+  const ROUTE_MAX_METERS = 200000;
+  const ROUTE_POINT_EPSILON_METERS = 0.0001;
+  const GPX_NAMESPACE = 'http://www.topografix.com/GPX/1/1';
+  const ROUTELAB_GPX_NAMESPACE = 'urn:dev.dsh.routelab:gpx';
+  let geometryMode = 'raw', sourceOffsetMeters = null;
+  function clearEffectiveGeometry() { geometryMode = 'raw'; sourceOffsetMeters = null; }
+  function effectiveMetadata(value) {
+    if (!value || value.kind !== 'effective' || value.version !== 1 || typeof value.closed !== 'boolean'
+      || !Number.isInteger(value.sourceOffsetMeters) || value.sourceOffsetMeters < 0 || value.sourceOffsetMeters > 5
+      || (value.sampled !== undefined && typeof value.sampled !== 'boolean')
+      || (value.sourcePointCount !== undefined && (!Number.isInteger(value.sourcePointCount) || value.sourcePointCount < 2 || value.sourcePointCount > 120000))) {
+      throw new Error('不支持或无效的 RouteLab 路线标记');
+    }
+    return value;
+  }
+  const editIds = ['locate', 'sample', 'import', 'coordinates', 'closed', 'pace', 'laps', 'pace-variation', 'route-offset', 'start-delay', 'set-start-real', 'pace-faster', 'pace-slower'];
   let points = [], map = null, routeLayer = null, realMarker = null, movingMarker = null;
   let state = {}, saveTimer, starting = false, startTimeout, lastError = '', lastNotice = '';
   let realPosition = null, realSignature = '', requestCenter = false, accuracyCircle = null;
@@ -33,7 +48,7 @@
   function newRouteFromFixed() {
     if (!fixedEditable() || !fixedTarget || fixedInputDirty) return;
     if (state.running && !samePosition(fixedTarget, state)) return notify('请先更新模拟位置，确认已输出此起点后再画路线。', true);
-    points = [[fixedTarget.latitude, fixedTarget.longitude]];
+    clearEffectiveGeometry(); points = [[fixedTarget.latitude, fixedTarget.longitude]];
     virtualStart = { ...fixedTarget }; planningRoute = true; uiMode = 'route';
     clearTimeout(saveTimer); persistDraft(); renderMode(); updateState(state); drawRoute();
     if (map) map.setView(points[0], 17);
@@ -140,17 +155,211 @@
     const h = Math.sin(dlat / 2) ** 2 + Math.cos(a[0] * p) * Math.cos(b[0] * p) * Math.sin(dlon / 2) ** 2;
     return 2 * R * Math.atan2(Math.sqrt(Math.min(1, h)), Math.sqrt(Math.max(0, 1 - h)));
   }
-  function pathFor(plan) {
-    const path = plan.points.map(p => p.slice());
-    if (plan.closed && path.length > 1 && distance(path[0], path[path.length - 1]) > 0.0001) path.push(path[0].slice());
-    return path;
+  let routeGeometryKey = '', routeGeometryCache = null;
+  function bearing(a, b) {
+    const p = Math.PI / 180, lat1 = a[0] * p, lat2 = b[0] * p, dlon = (b[1] - a[1]) * p;
+    const angle = Math.atan2(Math.sin(dlon) * Math.cos(lat2), Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dlon)) / p;
+    return (angle % 360 + 360) % 360;
   }
-  function pathLength(plan) {
-    const path = pathFor(plan);
+  function interpolateGeo(a, b, fraction) {
+    const d = distance(a, b), theta = bearing(a, b) * Math.PI / 180, angular = d * fraction / R, lat1 = a[0] * Math.PI / 180, lon1 = a[1] * Math.PI / 180;
+    const lat = Math.asin(Math.max(-1, Math.min(1, Math.sin(lat1) * Math.cos(angular) + Math.cos(lat1) * Math.sin(angular) * Math.cos(theta))));
+    const lon = lon1 + Math.atan2(Math.sin(theta) * Math.sin(angular) * Math.cos(lat1), Math.cos(angular) - Math.sin(lat1) * Math.sin(lat));
+    return [lat * 180 / Math.PI, ((lon * 180 / Math.PI + 540) % 360) - 180];
+  }
+  function offsetCoordinate(point, bearingDegrees, meters) {
+    if (Math.abs(meters) < 1e-9) return point.slice();
+    const p = Math.PI / 180, theta = bearingDegrees * p, angular = meters / R, lat1 = point[0] * p, lon1 = point[1] * p;
+    const lat = Math.asin(Math.max(-1, Math.min(1, Math.sin(lat1) * Math.cos(angular) + Math.cos(lat1) * Math.sin(angular) * Math.cos(theta))));
+    const lon = lon1 + Math.atan2(Math.sin(theta) * Math.sin(angular) * Math.cos(lat1), Math.cos(angular) - Math.sin(lat1) * Math.sin(lat));
+    return [lat / p, ((lon / p + 540) % 360) - 180];
+  }
+  function localMeters(origin, point) {
+    const d = distance(origin, point), theta = bearing(origin, point) * Math.PI / 180;
+    return [d * Math.sin(theta), d * Math.cos(theta)];
+  }
+  function fromLocalMeters(origin, east, north) {
+    const d = Math.hypot(east, north);
+    return d < 1e-9 ? origin.slice() : offsetCoordinate(origin, Math.atan2(east, north) * 180 / Math.PI, d);
+  }
+  function removeAdjacentDuplicates(source, preserveClosed = false) {
+    const out = [];
+    const hasClosingPoint = preserveClosed && source.length > 1 && distance(source[0], source[source.length - 1]) <= ROUTE_POINT_EPSILON_METERS;
+    const end = hasClosingPoint ? source.length - 1 : source.length;
+    for (let i = 0; i < end; i++) {
+      const point = source[i];
+      if (!out.length || distance(out[out.length - 1], point) > ROUTE_POINT_EPSILON_METERS) out.push(point.slice());
+    }
+    if (hasClosingPoint && out.length) {
+      const first = out[0];
+      while (out.length > 1 && distance(out[out.length - 1], first) <= ROUTE_POINT_EPSILON_METERS) out.pop();
+      out.push(first.slice());
+    }
+    return out;
+  }
+  function routeLength(path) {
     let total = 0;
     for (let i = 1; i < path.length; i++) total += distance(path[i - 1], path[i]);
     return total;
   }
+  function roundedPath(source, closed) {
+    source = removeAdjacentDuplicates(source, closed);
+    if (source.length < 3) return source.map(p => p.slice());
+    const n = source.length, repeated = closed && distance(source[0], source[n - 1]) <= ROUTE_POINT_EPSILON_METERS, unique = repeated ? n - 1 : n;
+    if (unique < 3) return source.map(p => p.slice());
+    const corners = Array(unique).fill(null);
+    for (let i = 0; i < unique; i++) {
+      if (!closed && (i === 0 || i === unique - 1)) continue;
+      const previous = i === 0 ? unique - 1 : i - 1, next = i === unique - 1 ? 0 : i + 1;
+      const before = source[previous], vertex = source[i], after = source[next];
+      const incoming = distance(before, vertex), outgoing = distance(vertex, after);
+      if (incoming < 0.5 || outgoing < 0.5) continue;
+      const turn = ((bearing(vertex, after) - bearing(before, vertex) + 540) % 360) - 180, absTurn = Math.abs(turn);
+      if (absTurn < 7 || absTurn > 175) continue;
+      const cut = Math.min(8 * Math.tan(absTurn * Math.PI / 360), Math.min(incoming, outgoing) * 0.45);
+      if (!Number.isFinite(cut) || cut < 0.5) continue;
+      corners[i] = { entry: interpolateGeo(before, vertex, (incoming - cut) / incoming), exit: interpolateGeo(vertex, after, cut / outgoing), cutIn: cut };
+    }
+    const out = [];
+    if (closed) {
+      out.push(source[0].slice());
+      const seam = corners[0];
+      if (!seam) {
+        for (let i = 1; i < unique; i++) appendRoundedCorner(out, source[i], corners[i]);
+        out.push(source[0].slice());
+      } else {
+        appendSeamCubic(out, source[0], seam, false);
+        for (let i = 1; i < unique; i++) appendRoundedCorner(out, source[i], corners[i]);
+        out.push(seam.entry.slice());
+        appendSeamCubic(out, source[0], seam, true);
+      }
+    } else {
+      out.push(source[0].slice());
+      for (let i = 1; i < unique - 1; i++) appendRoundedCorner(out, source[i], corners[i]);
+      out.push(source[unique - 1].slice());
+    }
+    return removeAdjacentDuplicates(out, closed);
+  }
+  function appendRoundedCorner(out, control, corner) {
+    if (!corner) { out.push(control.slice()); return; }
+    out.push(corner.entry.slice());
+    const a = localMeters(control, corner.entry), b = localMeters(control, corner.exit);
+    const entryLength = Math.hypot(a[0], a[1]), exitLength = Math.hypot(b[0], b[1]);
+    if (entryLength < 1e-9 || exitLength < 1e-9) { out.push(corner.exit.slice()); return; }
+    const inEast = -a[0] / entryLength, inNorth = -a[1] / entryLength;
+    const outEast = b[0] / exitLength, outNorth = b[1] / exitLength;
+    const turn = Math.acos(Math.max(-1, Math.min(1, inEast * outEast + inNorth * outNorth)));
+    const tangentHalf = Math.tan(turn / 2);
+    const radius = tangentHalf < 1e-9 ? Math.min(entryLength, exitLength) : Math.min(entryLength, exitLength) / tangentHalf;
+    let handle = (4 / 3) * Math.tan(turn / 4) * radius;
+    handle = Math.max(0.1, Math.min(handle, Math.min(entryLength, exitLength) * 0.60));
+    const p0 = a, p1 = [a[0] + inEast * handle, a[1] + inNorth * handle];
+    const p2 = [b[0] - outEast * handle, b[1] - outNorth * handle], p3 = b;
+    appendCubicLocal(out, control, p0, p1, p2, p3, 1.0);
+  }
+  function appendSeamCubic(out, origin, seam, firstPiece) {
+    const entry = localMeters(origin, seam.entry), exit = localMeters(origin, seam.exit);
+    const entryLength = Math.hypot(entry[0], entry[1]), exitLength = Math.hypot(exit[0], exit[1]);
+    const inEast = entryLength < 1e-9 ? 0 : -entry[0] / entryLength;
+    const inNorth = entryLength < 1e-9 ? 1 : -entry[1] / entryLength;
+    const outEast = exitLength < 1e-9 ? 0 : exit[0] / exitLength;
+    const outNorth = exitLength < 1e-9 ? 1 : exit[1] / exitLength;
+    let tangentEast = inEast + outEast, tangentNorth = inNorth + outNorth;
+    let tangentLength = Math.hypot(tangentEast, tangentNorth);
+    if (tangentLength < 1e-9) {
+      tangentEast = outEast; tangentNorth = outNorth;
+      tangentLength = Math.max(1e-9, Math.hypot(tangentEast, tangentNorth));
+    }
+    tangentEast /= tangentLength; tangentNorth /= tangentLength;
+    const handle = Math.max(0.1, Math.min(seam.cutIn * 0.60, Math.min(entryLength, exitLength) * 0.60));
+    const zero = [0, 0];
+    if (firstPiece) {
+      appendCubicLocal(out, origin, entry, [entry[0] + inEast * handle, entry[1] + inNorth * handle], [-tangentEast * handle, -tangentNorth * handle], zero, 0.5);
+    } else {
+      appendCubicLocal(out, origin, zero, [tangentEast * handle, tangentNorth * handle], [exit[0] - outEast * handle, exit[1] - outNorth * handle], exit, 0.5);
+    }
+  }
+  function appendCubicLocal(out, origin, p0, p1, p2, p3, sampleMeters) {
+    const span = Math.hypot(p0[0] - p1[0], p0[1] - p1[1])
+      + Math.hypot(p1[0] - p2[0], p1[1] - p2[1])
+      + Math.hypot(p2[0] - p3[0], p2[1] - p3[1]);
+    const steps = Math.max(2, Math.min(128, Math.ceil(span / sampleMeters)));
+    for (let i = 1; i <= steps; i++) {
+      if (out.length >= 120000) throw new Error('平滑后的路线点过多');
+      const t = i / steps, u = 1 - t;
+      const east = u*u*u*p0[0] + 3*u*u*t*p1[0] + 3*u*t*t*p2[0] + t*t*t*p3[0];
+      const north = u*u*u*p0[1] + 3*u*u*t*p1[1] + 3*u*t*t*p2[1] + t*t*t*p3[1];
+      out.push(fromLocalMeters(origin, east, north));
+    }
+  }
+  function applyRouteOffset(base, amplitude, closed) {
+    if (amplitude <= 0 || base.length < 2) return base.map(p => p.slice());
+    const cumulative = [0];
+    for (let i = 1; i < base.length; i++) cumulative.push(cumulative[i - 1] + distance(base[i - 1], base[i]));
+    const length = cumulative[cumulative.length - 1];
+    if (!Number.isFinite(length) || length <= 0 || length > ROUTE_MAX_METERS) throw new Error('单圈路线需在 20 米至 200 公里之间');
+    const steps = Math.max(1, Math.ceil(length / 5)), cycles = Math.max(1, Math.round(length / 75));
+    function sample(along) {
+      let low = 0, high = cumulative.length - 1;
+      while (low < high) { const mid = (low + high) >>> 1; if (cumulative[mid] < along) low = mid + 1; else high = mid; }
+      let end = low < cumulative.length && cumulative[low] === along ? low + 1 : low;
+      end = Math.max(1, Math.min(base.length - 1, end));
+      const segment = cumulative[end] - cumulative[end - 1], fraction = Math.max(0, Math.min(1, (along - cumulative[end - 1]) / segment));
+      if (fraction <= 0) return { point: base[end - 1].slice(), bearing: bearing(base[end - 1], base[end]) };
+      if (fraction >= 1) return { point: base[end].slice(), bearing: bearing(base[end - 1], base[end]) };
+      const point = interpolateGeo(base[end - 1], base[end], fraction);
+      return { point, bearing: bearing(point, base[end]) };
+    }
+    const out = [], capacity = steps + cumulative.length + 1;
+    let uniformIndex = 0, vertexIndex = 0, alongPrevious = -Infinity, previous = null, total = 0;
+    while (uniformIndex <= steps || vertexIndex < cumulative.length) {
+      const uniform = uniformIndex <= steps ? length * uniformIndex / steps : Infinity;
+      const vertex = vertexIndex < cumulative.length ? cumulative[vertexIndex] : Infinity;
+      let along;
+      if (Math.abs(uniform - vertex) <= ROUTE_POINT_EPSILON_METERS) {
+        along = vertex; uniformIndex++; vertexIndex++;
+      } else if (uniform < vertex) { along = uniform; uniformIndex++; }
+      else { along = vertex; vertexIndex++; }
+      if (along - alongPrevious <= ROUTE_POINT_EPSILON_METERS) continue;
+      alongPrevious = along;
+      const x = Math.max(0, Math.min(1, along / length)), center = sample(along);
+      let wave = 0.65 * Math.sin(2 * Math.PI * cycles * x) + 0.25 * Math.sin(4 * Math.PI * cycles * x) + 0.10 * Math.sin(6 * Math.PI * cycles * x);
+      if (!closed) wave *= Math.sin(Math.PI * x) ** 2;
+      let point = (along <= ROUTE_POINT_EPSILON_METERS || length - along <= ROUTE_POINT_EPSILON_METERS)
+        ? center.point.slice()
+        : offsetCoordinate(center.point, center.bearing - 90, amplitude * wave);
+      if (previous) {
+        const segment = distance(previous, point);
+        if (segment <= ROUTE_POINT_EPSILON_METERS) continue;
+        total += segment;
+        if (total > ROUTE_MAX_METERS) throw new Error('单圈路线需在 20 米至 200 公里之间');
+      }
+      out.push(point); previous = point;
+      if (out.length > capacity) throw new Error('路线几何采样无效');
+    }
+    return removeAdjacentDuplicates(out, closed);
+  }
+  function pathFor(plan) {
+    const amplitude = Number(plan.routeOffsetMeters === undefined ? 2 : plan.routeOffsetMeters);
+    const signature = JSON.stringify([plan.points, plan.closed, amplitude, plan.geometryMode || 'raw']);
+    if (signature === routeGeometryKey && routeGeometryCache) return routeGeometryCache;
+    let path = removeAdjacentDuplicates(plan.points.map(p => p.slice()), false);
+    if (path.length < 2) return routeGeometryCache = (routeGeometryKey = signature, path);
+    if (plan.closed && distance(path[0], path[path.length - 1]) > ROUTE_POINT_EPSILON_METERS) path.push(path[0].slice());
+    const rawLength = routeLength(path);
+    if (!Number.isFinite(rawLength) || rawLength > ROUTE_MAX_METERS) throw new Error('单圈路线需在 20 米至 200 公里之间');
+    if (plan.geometryMode === 'effective') {
+      routeGeometryCache = path; routeGeometryKey = signature;
+      return routeGeometryCache;
+    }
+    const rounded = roundedPath(path, !!plan.closed), roundedLength = routeLength(rounded);
+    if (!Number.isFinite(roundedLength) || roundedLength <= 0 || roundedLength > ROUTE_MAX_METERS) throw new Error('单圈路线需在 20 米至 200 公里之间');
+    const effective = applyRouteOffset(rounded, amplitude, !!plan.closed), effectiveLength = routeLength(effective);
+    if (!Number.isFinite(effectiveLength) || effectiveLength <= 0 || effectiveLength > ROUTE_MAX_METERS) throw new Error('单圈路线需在 20 米至 200 公里之间');
+    routeGeometryCache = effective; routeGeometryKey = signature;
+    return routeGeometryCache;
+  }
+  function pathLength(plan) { return routeLength(pathFor(plan)); }
   function normalized(input) {
     if (!Array.isArray(input) || input.length > 5000) throw new Error('路线最多支持 5000 个点');
     return input.map(p => {
@@ -165,12 +374,15 @@
     if (!match) throw new Error('配速请使用“分:秒”，例如 6:00');
     const paceSeconds = Number(match[1]) * 60 + Number(match[2]), laps = Number($('laps').value);
     const paceVariationPercent = Number($('pace-variation').value);
+    const routeOffsetMeters = Number($('route-offset').value);
     const delayInput = $('start-delay').value.trim(), startDelaySeconds = Number(delayInput);
     if (!delayInput || !Number.isInteger(startDelaySeconds) || startDelaySeconds < 0 || startDelaySeconds > 300) throw new Error('起跑延迟需为 0–300 的整数秒');
     if (paceSeconds < 120 || paceSeconds > 1800) throw new Error('配速范围为 2:00–30:00 / 公里');
     if (!Number.isInteger(laps) || laps < 1 || laps > 100) throw new Error('圈数范围为 1–100');
     if (!Number.isInteger(paceVariationPercent) || paceVariationPercent < 0 || paceVariationPercent > 20) throw new Error('配速波动范围为 0%–20%');
-    const plan = { points: normalized(points), closed: $('closed').checked, paceSeconds, laps, paceVariationPercent, startDelaySeconds };
+    if (!Number.isInteger(routeOffsetMeters) || routeOffsetMeters < 0 || routeOffsetMeters > 5) throw new Error('路线偏移范围为 0–5 米');
+    const plan = { points: normalized(points), closed: $('closed').checked, paceSeconds, laps, paceVariationPercent, startDelaySeconds, routeOffsetMeters, geometryMode };
+    if (geometryMode === 'effective') plan.sourceOffsetMeters = sourceOffsetMeters;
     if (!plan.closed && laps !== 1) throw new Error('多圈运行需要开启闭合路线');
     if (allowDraft) return plan;
     if (plan.points.length < 2) throw new Error('请在地图上添加至少两个路线点');
@@ -307,11 +519,11 @@
     if (!realPosition) return notify('请先点“定位”取得真实位置。', true);
     if (!realPositionFresh() || state.locating) return notify('请等待定位完成，使用两分钟内取得的真实位置。', true);
     if (points.length < 2) return notify('请先绘制或导入一条至少两个点的路线。', true);
-    const previous = points;
-    points = points.map(p => p.slice());
+    const previous = points, previousMode = geometryMode, previousSource = sourceOffsetMeters;
+    clearEffectiveGeometry(); points = points.map(p => p.slice());
     points[0] = [realPosition.latitude, realPosition.longitude];
     try { readPlan(); }
-    catch (e) { points = previous; return notify('真实位置不能作为有效起点：' + e.message, true); }
+    catch (e) { points = previous; geometryMode = previousMode; sourceOffsetMeters = previousSource; return notify('真实位置不能作为有效起点：' + e.message, true); }
     updatePlan(true, false); drawRoute(true);
     $('map-label').textContent = '路线首点已设为真实位置';
     notify('仅路线首点已替换为真实位置，其余路线点未移动；请检查路线后再开始。');
@@ -320,7 +532,9 @@
   function drawRoute(fit = false) {
     if (!map || !routeLayer) return;
     routeLayer.clearLayers();
-    const path = pathFor({ points, closed: $('closed').checked });
+    let path = [];
+    try { path = pathFor({ points, closed: $('closed').checked, routeOffsetMeters: Number($('route-offset').value), geometryMode }); }
+    catch (_) { /* updatePlan reports invalid/oversized geometry; keep the map responsive. */ }
     if (path.length > 1) L.polyline(path, { color: '#087f75', weight: 4, opacity: 0.95 }).addTo(routeLayer);
     // Large GPX files stay fast: the line retains all points, labels are sampled.
     const every = Math.max(1, Math.ceil(points.length / 70));
@@ -344,6 +558,11 @@
     $('point-count').textContent = points.length + ' 个途经点';
     const variation = Number($('pace-variation').value);
     $('variation-value').textContent = variation === 0 ? '匀速 · 按目标平均配速' : '±' + variation + '% · 平滑波动，平均配速不变';
+    const routeOffset = Number($('route-offset').value);
+    $('route-offset').disabled = !editable() || geometryMode === 'effective';
+    $('route-offset-value').textContent = geometryMode === 'effective'
+      ? '已导入有效轨迹 · 原偏移 ±' + sourceOffsetMeters + ' 米；修改路线后可重新设置'
+      : routeOffset === 0 ? '自动圆角转弯 · 不增加侧向偏移' : '自动圆角转弯 · 最大偏移约 ±' + routeOffset + ' 米';
     let valid = false;
     try {
       const plan = readPlan(), total = pathLength(plan) * plan.laps;
@@ -384,17 +603,41 @@
   function applyPlan(plan, fit = true) {
     const variation = plan.paceVariationPercent === undefined ? 8 : Number(plan.paceVariationPercent);
     const delay = plan.startDelaySeconds === undefined ? 6 : Number(plan.startDelaySeconds);
+    const routeOffset = plan.routeOffsetMeters === undefined ? 2 : Number(plan.routeOffsetMeters);
     if ((plan.startDelaySeconds !== undefined && typeof plan.startDelaySeconds !== 'number' && typeof plan.startDelaySeconds !== 'string') || (typeof plan.startDelaySeconds === 'string' && !plan.startDelaySeconds.trim()) || !Number.isInteger(delay) || delay < 0 || delay > 300) throw new Error('保存的起跑延迟无效');
     if (plan.paceVariationPercent === null || !Number.isInteger(variation) || variation < 0 || variation > 20) throw new Error('保存的配速波动幅度无效');
-    points = normalized(plan.points || []);
+    if (plan.routeOffsetMeters === null || !Number.isInteger(routeOffset) || routeOffset < 0 || routeOffset > 5) throw new Error('保存的路线偏移无效');
+    const nextMode = plan.geometryMode === undefined ? 'raw' : plan.geometryMode;
+    if (nextMode !== 'raw' && nextMode !== 'effective') throw new Error('保存的路线几何类型无效');
+    const nextSourceOffset = nextMode === 'effective' ? (plan.sourceOffsetMeters === undefined ? routeOffset : plan.sourceOffsetMeters) : null;
+    if (nextMode === 'effective') effectiveMetadata({ kind:'effective', version:1, closed:plan.closed !== false, sourceOffsetMeters:nextSourceOffset });
+    const nextPoints = normalized(plan.points || []);
+    if (nextMode === 'effective' && plan.closed !== false && (nextPoints.length < 2 || distance(nextPoints[0], nextPoints[nextPoints.length - 1]) > ROUTE_POINT_EPSILON_METERS)) throw new Error('闭合有效轨迹缺少闭合点');
+    points = nextPoints; geometryMode = nextMode; sourceOffsetMeters = nextSourceOffset;
     $('closed').checked = plan.closed !== false;
     $('pace').value = paceText(Number(plan.paceSeconds) || 360);
     $('laps').value = String(Number(plan.laps) || 1);
     $('pace-variation').value = String(variation);
+    $('route-offset').value = String(routeOffset);
     $('start-delay').value = String(delay);
     updatePlan(false);
     if (fit) drawRoute(true);
   }
+  function renderProbe() {
+    const active = !!state.probeActive, running = !!state.running;
+    $('probe-status').textContent = active ? '监听中 · ' + (Number(state.probeCount) || 0) + ' 次回调' : running ? '模拟运行中 · 未监听' : '模拟未运行';
+    $('probe-start').disabled = !running || active || starting;
+    $('probe-stop').disabled = !active;
+    const value = state.probeLocation;
+    if (!value) {
+      $('probe-result').textContent = active ? '监听已启动，等待 GPS／网络位置回调…' : '启动模拟后开始回读；这里只观察 Android 回调，不改变定位输出。';
+      return;
+    }
+    const accuracy = value.accuracy === null || value.accuracy === undefined || !Number.isFinite(Number(value.accuracy)) ? '精度未知' : '精度 ±' + Math.round(Number(value.accuracy)) + ' 米';
+    const speed = value.speedMps === null || value.speedMps === undefined || !Number.isFinite(Number(value.speedMps)) ? '速度未知' : '速度 ' + Number(value.speedMps).toFixed(2) + ' 米/秒';
+    $('probe-result').textContent = '提供者 ' + String(value.provider || 'unknown') + ' · 系统标记：' + (value.mock === true ? '模拟位置' : value.mock === false ? '非模拟位置' : '未知') + '\n纬度 ' + Number(value.latitude).toFixed(6) + '　经度 ' + Number(value.longitude).toFixed(6) + '\n' + accuracy + ' · ' + speed;
+  }
+
   function updateState(next) {
     state = next || {};
     const active = !!state.running, fixedRun = state.mode === 'fixed';
@@ -431,7 +674,7 @@
     $('authorization').classList.toggle('ready', !!state.mockAllowed);
     $('auth-text').textContent = bridge ? (state.mockAllowed ? '模拟定位已授权 · 可选择位置或路线' : '尚未选择模拟定位应用 · 点击设置') : '浏览器预览 · 安卓端可输出系统定位';
     for (const id of editIds) $(id).disabled = !editable();
-    if (fixed) for (const id of ['sample', 'import', 'coordinates', 'closed', 'pace', 'laps', 'pace-variation', 'start-delay', 'set-start-real', 'pace-faster', 'pace-slower']) $(id).disabled = true;
+    if (fixed) for (const id of ['sample', 'import', 'coordinates', 'closed', 'pace', 'laps', 'pace-variation', 'route-offset', 'start-delay', 'set-start-real', 'pace-faster', 'pace-slower']) $(id).disabled = true;
     $('locate').disabled = active || starting || !!state.locating;
     $('locate').textContent = state.locating ? '定位中…' : '◎ 定位';
     if ((!active || fixedRun) && movingMarker && map) { map.removeLayer(movingMarker); movingMarker = null; }
@@ -467,7 +710,7 @@
       lastNotice = state.notice;
     }
     if (active) $('action-hint').textContent = fixedRun ? (uiMode === 'route' ? '正在保持虚拟起点，可继续画路线并调整配速与延迟；点开始跑步后交接。' : '换点后点更新才生效；点停止可移除模拟定位。') : waiting ? '倒计时期间保持起点；暂停会冻结倒计时，停止可取消。' : state.paused ? '暂停保持当前位置；点停止才能结束。' : '切换应用后继续运行，可在通知栏停止。';
-    renderMode(); updatePlan(false, false);
+    renderMode(); updatePlan(false, false); renderProbe();
   }
   function makePreviewProfile(plan) {
     const totalMeters = pathLength(plan) * plan.laps, averageSpeed = 1000 / plan.paceSeconds;
@@ -527,8 +770,7 @@
       const segment = distance(path[i - 1], path[i]);
       if (remaining <= segment && segment > 0) {
         const f = remaining / segment, a = path[i - 1], b = path[i];
-        const dx = ((b[1] - a[1] + 540) % 360) - 180;
-        coordinate = [a[0] + (b[0] - a[0]) * f, ((a[1] + dx * f + 540) % 360) - 180]; break;
+        coordinate = interpolateGeo(a, b, f); break;
       }
       remaining -= segment;
     }
@@ -559,7 +801,7 @@
       }
       if (!editable()) return;
       if (points.length >= 5000) return notify('路线最多支持 5000 个点', true);
-      try { points.push(normalized([[event.latlng.lat, event.latlng.wrap().lng]])[0]); updatePlan(); }
+      try { const next = normalized([[event.latlng.lat, event.latlng.wrap().lng]])[0]; clearEffectiveGeometry(); points.push(next); updatePlan(); }
       catch (e) { notify(e.message, true); }
     });
     map.on('dragend', () => { $('map-label').textContent = 'WGS84 · 手动选点'; });
@@ -615,14 +857,20 @@
   $('developer-settings').addEventListener('click', () => call('openMockSettings'));
   $('location-settings').addEventListener('click', () => call('openLocationSettings'));
   $('locate').addEventListener('click', () => { if (state.running || starting || state.locating) return; requestCenter = true; call('requestLocation'); });
+  $('probe-start').addEventListener('click', () => {
+    if (!state.running) return notify('请先在本 App 启动定点或路线模拟。', true);
+    if (!bridge) return notify('系统定位回读只在 Android App 内可用。', true);
+    call('startLocationProbe');
+  });
+  $('probe-stop').addEventListener('click', () => { if (bridge) call('stopLocationProbe'); });
   $('center-real').addEventListener('click', () => renderRealPosition(true));
   $('set-start-real').addEventListener('click', setRouteStartToReal);
-  $('undo').addEventListener('click', () => { if (editable()) { points.pop(); updatePlan(); } });
-  $('clear').addEventListener('click', () => { if (editable()) { points = []; updatePlan(); notify('路线已清空'); } });
+  $('undo').addEventListener('click', () => { if (editable()) { clearEffectiveGeometry(); points.pop(); updatePlan(); } });
+  $('clear').addEventListener('click', () => { if (editable()) { clearEffectiveGeometry(); points = []; updatePlan(); notify('路线已清空'); } });
   $('sample').addEventListener('click', () => {
     if (!editable()) return;
     const center = map ? map.getCenter() : { lat: 39.9928, lng: 116.389 };
-    points = Array.from({ length: 24 }, (_, i) => {
+    clearEffectiveGeometry(); points = Array.from({ length: 24 }, (_, i) => {
       const angle = i * Math.PI * 2 / 24;
       return [center.lat + Math.sin(angle) * 0.0012, center.lng + Math.cos(angle) * 0.0018];
     });
@@ -630,7 +878,11 @@
     $('map-label').textContent = '示例环线 · 请检查位置';
     updatePlan(); drawRoute(true); notify('已在当前地图中心生成示例环线，请检查位置后再开始。');
   });
-  for (const id of ['closed', 'pace', 'laps', 'pace-variation', 'start-delay']) $(id).addEventListener('input', () => updatePlan(true, id === 'closed'));
+  for (const id of ['closed', 'pace', 'laps', 'pace-variation', 'route-offset', 'start-delay']) $(id).addEventListener('input', () => {
+    if (!editable() || (id === 'route-offset' && geometryMode === 'effective')) return;
+    if (id === 'closed' || id === 'route-offset') clearEffectiveGeometry();
+    updatePlan(true, id === 'closed' || id === 'route-offset');
+  });
   function changePace(delta) {
     const match = /^(\d{1,2}):([0-5]\d)$/.exec($('pace').value.trim());
     const current = match ? Number(match[1]) * 60 + Number(match[2]) : 360;
@@ -650,8 +902,9 @@
       const rows = $('coordinate-input').value.trim().split(/\r?\n/).filter(row => row.trim());
       if (rows.length < 2) throw new Error('请至少输入两个点');
       const next = normalized(rows.map(row => row.trim().split(/[,，\s]+/)));
-      const previous = points; points = next;
-      try { readPlan(); } catch (e) { points = previous; throw e; }
+      const previous = points, previousMode = geometryMode, previousSource = sourceOffsetMeters;
+      clearEffectiveGeometry(); points = next;
+      try { readPlan(); } catch (e) { points = previous; geometryMode = previousMode; sourceOffsetMeters = previousSource; throw e; }
       updatePlan(); drawRoute(true); $('map-label').textContent = 'WGS84 · 手动坐标路线'; closeDialog('coordinates-dialog');
     } catch (e) { $('coordinate-error').textContent = e.message; }
   });
@@ -703,6 +956,70 @@
     previewTick();
     Object.assign(previewState, { running: false, paused: false, finished: false, waiting: false, countdownSeconds: 0, speedMps: 0, notice: '浏览器预览已停止' }); poll();
   });
+  function xmlLocalName(node) { return String(node.localName || node.nodeName || '').split(':').pop(); }
+  function xmlNamespace(node) {
+    const name = String(node.nodeName || ''), prefix = name.includes(':') ? name.split(':')[0] : null;
+    if (typeof node.lookupNamespaceURI === 'function') return node.lookupNamespaceURI(prefix) || '';
+    // Resolve namespace declarations through DOM ancestors for small XML DOM hosts.
+    const attribute = prefix ? 'xmlns:' + prefix : 'xmlns';
+    for (let current = node; current && current.nodeType === 1; current = current.parentNode) {
+      if (current.hasAttribute(attribute)) return current.getAttribute(attribute);
+    }
+    return '';
+  }
+  function parseGpxDocument(text) {
+    if (/<!DOCTYPE/i.test(text)) throw new Error('不支持含 DOCTYPE 的 GPX');
+    const xml = new DOMParser().parseFromString(text, 'text/xml');
+    if (xml.querySelector('parsererror')) throw new Error('GPX 不是有效的 XML 文件');
+    const elements = Array.from(xml.querySelectorAll('*'));
+    const gpxElements = elements.filter(node => xmlNamespace(node) === GPX_NAMESPACE || xmlNamespace(node) === '');
+    const byName = name => gpxElements.filter(node => xmlLocalName(node) === name);
+    const tracks = byName('trk'), trackPoints = byName('trkpt'), routePoints = byName('rtept'), waypoints = byName('wpt');
+    if (trackPoints.length + routePoints.length + waypoints.length > 5000) throw new Error('GPX 最多支持 5000 个路线点');
+    const selected = trackPoints.length ? trackPoints : routePoints.length ? routePoints : waypoints;
+    const imported = { type:'routeImported', points:selected.map(node => [node.getAttribute('lat'), node.getAttribute('lon')]) };
+    const markers = elements.filter(node => xmlNamespace(node) === ROUTELAB_GPX_NAMESPACE);
+    if (markers.length) {
+      const marker = markers[0], extensions = marker.parentNode, track = extensions && extensions.parentNode;
+      const root = track && track.parentNode;
+      if (markers.length !== 1 || xmlLocalName(marker) !== 'effective-track' || marker.children.length
+        || !extensions || xmlLocalName(extensions) !== 'extensions' || !gpxElements.includes(extensions)
+        || tracks.length !== 1 || tracks[0] !== track || !root || xmlLocalName(root) !== 'gpx'
+        || root !== xml.documentElement || !gpxElements.includes(root) || !trackPoints.length
+        || trackPoints.some(node => { let parent = node.parentNode; while (parent && parent !== track && parent !== root) parent = parent.parentNode; return parent !== track; })) {
+        throw new Error('不支持或无效的 RouteLab 路线标记');
+      }
+      const closedText = marker.getAttribute('closed'), offsetText = marker.getAttribute('source-offset-meters');
+      const sampledText = marker.getAttribute('sampled'), countText = marker.getAttribute('source-point-count');
+      if (!['true','false'].includes(closedText) || !/^\d+$/.test(offsetText || '')
+        || (sampledText !== null && !['true','false'].includes(sampledText))
+        || (countText !== null && !/^\d+$/.test(countText))) throw new Error('不支持或无效的 RouteLab 路线标记');
+      imported.geometry = effectiveMetadata({ kind:marker.getAttribute('kind'), version:marker.getAttribute('version') === '1' ? 1 : 0,
+        closed:closedText === 'true', sourceOffsetMeters:Number(offsetText), sampled:sampledText === 'true',
+        sourcePointCount:countText === null ? selected.length : Number(countText) });
+      if (imported.geometry.sourcePointCount < selected.length) throw new Error('RouteLab 原始点数标记无效');
+    }
+    return imported;
+  }
+  function limitGpxPoints(source, limit = 5000) {
+    if (source.length <= limit) return source.map(point => point.slice());
+    // Distance-spaced existing samples retain exact first/last coordinates.
+    const cumulative = [0];
+    for (let i = 1; i < source.length; i++) cumulative.push(cumulative[i - 1] + distance(source[i - 1], source[i]));
+    const result = [source[0].slice()]; let previous = 0;
+    for (let i = 1; i < limit - 1; i++) {
+      const wanted = cumulative[cumulative.length - 1] * i / (limit - 1), latest = source.length - 1 - (limit - 1 - i);
+      let index = previous + 1;
+      while (index < latest && cumulative[index + 1] <= wanted) index++;
+      result.push(source[index].slice()); previous = index;
+    }
+    result.push(source[source.length - 1].slice()); return result;
+  }
+  function exportGpxText(plan) {
+    const effective = pathFor(plan), exported = limitGpxPoints(effective), sourceOffset = plan.geometryMode === 'effective' ? plan.sourceOffsetMeters : plan.routeOffsetMeters;
+    return '<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="RouteLab" xmlns="' + GPX_NAMESPACE + '" xmlns:routeLab="' + ROUTELAB_GPX_NAMESPACE + '"><trk><name>轨迹模拟器路线</name><extensions><routeLab:effective-track kind="effective" version="1" closed="' + plan.closed + '" source-offset-meters="' + sourceOffset + '" sampled="' + (exported.length < effective.length) + '" source-point-count="' + effective.length + '"/></extensions><trkseg>'
+      + exported.map(p => '<trkpt lat="' + p[0] + '" lon="' + p[1] + '"/>').join('') + '</trkseg></trk></gpx>';
+  }
   $('import').addEventListener('click', () => {
     if (bridge) return call('importGpx');
     const input = document.createElement('input'); input.type = 'file'; input.accept = '.gpx,application/gpx+xml,text/xml';
@@ -710,19 +1027,17 @@
       try {
         const file = input.files[0]; if (!file) return;
         if (file.size > 2 * 1024 * 1024) throw new Error('GPX 文件请小于 2 MB');
-        const text = await file.text(); if (/<!DOCTYPE/i.test(text)) throw new Error('不支持含 DOCTYPE 的 GPX');
-        const xml = new DOMParser().parseFromString(text, 'text/xml');
-        if (xml.querySelector('parsererror')) throw new Error('GPX 不是有效的 XML 文件');
-        let tags = xml.getElementsByTagName('trkpt'); if (!tags.length) tags = xml.getElementsByTagName('rtept'); if (!tags.length) tags = xml.getElementsByTagName('wpt');
-        window.onNativeEvent({ type: 'routeImported', points: Array.from(tags, node => [node.getAttribute('lat'), node.getAttribute('lon')]) });
+        const text = await file.text();
+        window.onNativeEvent(parseGpxDocument(text));
       } catch (e) { notify(e.message, true); }
     }); input.click();
   });
   $('export').addEventListener('click', () => {
     try {
       const plan = readPlan(); if (bridge) return call('exportGpx', JSON.stringify(plan));
-      const xml = '<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="RouteLab" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>' + pathFor(plan).map(p => '<trkpt lat="' + p[0] + '" lon="' + p[1] + '"/>').join('') + '</trkseg></trk></gpx>';
-      const url = URL.createObjectURL(new Blob([xml], { type: 'application/gpx+xml' }));
+      const xml = exportGpxText(plan), blob = new Blob([xml], { type: 'application/gpx+xml' });
+      if (blob.size > 2 * 1024 * 1024) throw new Error('导出的 GPX 文件超过 2 MB');
+      const url = URL.createObjectURL(blob);
       const link = document.createElement('a'); link.href = url; link.download = 'route-lab.gpx'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) { notify(e.message, true); }
   });
@@ -732,12 +1047,36 @@
         acceptRealPosition(event, requestCenter || !realPosition);
         requestCenter = false;
         notify('已定位，地图下方可查看坐标与精度。');
+      } else if (event.type === 'probeStatus') {
+        state.probeActive = !!event.active; state.probeCount = 0; state.probeLocation = null;
+        renderProbe(); notify(event.message || '回读监听已启动。');
+      } else if (event.type === 'probeLocation') {
+        state.probeActive = true; state.probeCount = (Number(state.probeCount) || 0) + 1; state.probeLocation = event;
+        renderProbe();
+      } else if (event.type === 'probeStopped') {
+        state.probeActive = false; state.probeCount = 0; state.probeLocation = null;
+        renderProbe(); if (event.message) notify(event.message);
+      } else if (event.type === 'probeError') {
+        renderProbe(); notify(event.message || '回读启动失败', true);
       } else if (event.type === 'routeImported') {
         if (!editable()) throw new Error('请停止运行后再导入路线');
         const next = normalized(event.points); if (next.length < 2) throw new Error('GPX 中至少需要两个路线点');
-        const previous = points; points = next;
-        try { readPlan(); } catch (e) { points = previous; throw e; }
-        updatePlan(); drawRoute(true); $('map-label').textContent = 'WGS84 · 已导入 GPX'; notify('已导入 ' + points.length + ' 个路线点，请检查连接线。');
+        const metadata = event.geometry === undefined ? null : effectiveMetadata(event.geometry);
+        if (metadata && metadata.closed && distance(next[0], next[next.length - 1]) > ROUTE_POINT_EPSILON_METERS) throw new Error('闭合有效轨迹缺少闭合点');
+        if (metadata && metadata.sourcePointCount !== undefined && metadata.sourcePointCount < next.length) throw new Error('RouteLab 原始点数标记无效');
+        const previous = { points, geometryMode, sourceOffsetMeters, closed:$('closed').checked, laps:$('laps').value, offset:$('route-offset').value };
+        points = next; clearEffectiveGeometry();
+        if (metadata) {
+          geometryMode = 'effective'; sourceOffsetMeters = metadata.sourceOffsetMeters;
+          $('closed').checked = metadata.closed; $('route-offset').value = String(metadata.sourceOffsetMeters);
+          if (!metadata.closed) $('laps').value = '1';
+        }
+        try { readPlan(); } catch (e) {
+          points = previous.points; geometryMode = previous.geometryMode; sourceOffsetMeters = previous.sourceOffsetMeters;
+          $('closed').checked = previous.closed; $('laps').value = previous.laps; $('route-offset').value = previous.offset; throw e;
+        }
+        updatePlan(); drawRoute(true); $('map-label').textContent = 'WGS84 · 已导入 GPX';
+        notify('已导入 ' + points.length + ' 个路线点' + (metadata ? '，保留有效轨迹，不再圆角或增加偏移。' : '，将按当前设置圆角并增加偏移，请检查连接线。'));
       } else if (event.type === 'error') {
         starting = false; pendingMode = ''; pendingFixedTarget = null; clearTimeout(startTimeout);
         updateState(state); notify(event.message, true);

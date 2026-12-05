@@ -36,10 +36,14 @@ import java.io.OutputStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.PriorityQueue;
 
 public final class MainActivity extends Activity {
     private static final int PERMISSIONS = 71, IMPORT_GPX = 81, EXPORT_GPX = 82;
+    private static final String GPX_NAMESPACE = "http://www.topografix.com/GPX/1/1";
+    private static final String ROUTELAB_GPX_NAMESPACE = "urn:dev.dsh.routelab:gpx";
     private final Handler main = new Handler(Looper.getMainLooper());
     private WebView web;
     private SharedPreferences prefs;
@@ -54,6 +58,11 @@ public final class MainActivity extends Activity {
     private Runnable locationTimeout;
     private volatile boolean locating;
     private volatile JSONObject realLocation;
+    private LocationListener probeListener;
+    private Runnable probeMonitor;
+    private volatile boolean probeActive;
+    private volatile JSONObject probeLocation;
+    private volatile int probeCount;
     private MapResources mapResources;
 
     @Override public void onCreate(Bundle state) {
@@ -122,9 +131,11 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public String getState() {
             JSONObject out = MockLocationService.snapshot();
             try {
-                out.put("version", "1.0.4");
+                out.put("version", "1.0.6");
                 if (!out.has("waiting")) out.put("waiting", false);
                 if (!out.has("countdownSeconds")) out.put("countdownSeconds", 0);
+                out.put("probeActive", probeActive).put("probeCount", probeCount);
+                out.put("probeLocation", probeLocation == null ? JSONObject.NULL : probeLocation);
                 String fixed = prefs.getString("fixed_position", "");
                 out.put("savedFixedPosition", fixed.length() == 0 ? JSONObject.NULL : new JSONObject(fixed));
                 out.put("locating", locating);
@@ -192,6 +203,7 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public void stop() {
             main.post(() -> {
                 pendingAction = ""; pendingPlan = ""; pendingFixed = "";
+                stopLocationProbeInternal("模拟已停止，回读监听已结束", true);
                 localError = ""; localNotice = "";
                 startService(new Intent(MainActivity.this, MockLocationService.class).setAction(MockLocationService.STOP));
             });
@@ -209,6 +221,16 @@ public final class MainActivity extends Activity {
                 ensurePermissions("locate");
             });
         }
+        @JavascriptInterface public void startLocationProbe() {
+            main.post(() -> {
+                if (!MockLocationService.isRunning()) { sendProbeError("请先启动定点或路线模拟，再开始回读测试"); return; }
+                if (permissionPending) { sendProbeError("请先完成当前权限请求，再重试回读"); return; }
+                ensurePermissions("probe");
+            });
+        }
+        @JavascriptInterface public void stopLocationProbe() {
+            main.post(() -> stopLocationProbeInternal("回读已停止", true));
+        }
         @JavascriptInterface public void importGpx() {
             main.post(() -> {
                 if (MockLocationService.isRunning()) { setError("请先停止，再导入路线"); return; }
@@ -221,16 +243,91 @@ public final class MainActivity extends Activity {
             main.post(() -> {
                 try {
                     AppPlan plan = AppPlan.parse(text);
-                    StringBuilder xml = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"RouteLab\" xmlns=\"http://www.topografix.com/GPX/1/1\"><trk><name>轨迹模拟器路线</name><trkseg>\n");
-                    for (double[] p : plan.points) appendGpxPoint(xml, p);
-                    if (plan.closed && RouteEngine.distanceMeters(plan.points[0][0], plan.points[0][1], plan.points[plan.points.length - 1][0], plan.points[plan.points.length - 1][1]) > 0.01) appendGpxPoint(xml, plan.points[0]);
+                    double[][] effective = plan.route.routePoints(), exported = limitGpxPoints(effective, 5000);
+                    int sourceOffset = "effective".equals(plan.geometryMode) ? plan.sourceOffsetMeters : plan.routeOffsetMeters;
+                    StringBuilder xml = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"RouteLab\" xmlns=\"" + GPX_NAMESPACE + "\" xmlns:routeLab=\"" + ROUTELAB_GPX_NAMESPACE + "\"><trk><name>轨迹模拟器路线</name><extensions><routeLab:effective-track kind=\"effective\" version=\"1\" closed=\"");
+                    xml.append(plan.closed).append("\" source-offset-meters=\"").append(sourceOffset)
+                        .append("\" sampled=\"").append(exported.length < effective.length)
+                        .append("\" source-point-count=\"").append(effective.length).append("\"/></extensions><trkseg>\n");
+                    for (double[] p : exported) appendGpxPoint(xml, p);
                     xml.append("</trkseg></trk></gpx>\n");
+                    if (xml.toString().getBytes(StandardCharsets.UTF_8).length > 2 * 1024 * 1024) throw new IllegalArgumentException("导出的 GPX 文件超过 2 MB");
                     pendingExport = xml.toString();
                     Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/gpx+xml").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "route-lab.gpx");
                     startActivityForResult(save, EXPORT_GPX);
                 } catch (Exception e) { setError(message(e)); }
             });
         }
+    }
+
+    private static final class GpxNode {
+        int previous, next, version;
+        boolean removed;
+        GpxNode(int previous, int next) { this.previous = previous; this.next = next; }
+    }
+
+    private static final class GpxCandidate {
+        final int index, version;
+        final double area;
+        GpxCandidate(int index, int version, double area) { this.index = index; this.version = version; this.area = area; }
+    }
+
+    private static double[][] limitGpxPoints(double[][] source, int limit) {
+        if (source == null || source.length < 2) throw new IllegalArgumentException("GPX 路线点不足");
+        if (limit < 2) throw new IllegalArgumentException("GPX 点数上限无效");
+        if (source.length <= limit) {
+            double[][] copy = new double[source.length][2];
+            for (int i = 0; i < source.length; i++) copy[i] = source[i].clone();
+            return copy;
+        }
+        final GpxNode[] nodes = new GpxNode[source.length];
+        for (int i = 0; i < source.length; i++) nodes[i] = new GpxNode(i - 1, i + 1 < source.length ? i + 1 : -1);
+        PriorityQueue<GpxCandidate> candidates = new PriorityQueue<GpxCandidate>(Math.min(source.length, 8192), new Comparator<GpxCandidate>() {
+            @Override public int compare(GpxCandidate a, GpxCandidate b) {
+                int areaOrder = Double.compare(a.area, b.area);
+                return areaOrder != 0 ? areaOrder : Integer.compare(a.index, b.index);
+            }
+        });
+        for (int i = 1; i < source.length - 1; i++) pushGpxCandidate(source, nodes, candidates, i);
+        int count = source.length;
+        while (count > limit) {
+            GpxCandidate candidate = candidates.poll();
+            if (candidate == null) throw new IllegalArgumentException("GPX 路线无法抽稀到点数上限");
+            GpxNode node = nodes[candidate.index];
+            if (node.removed || node.version != candidate.version) continue;
+            node.removed = true;
+            count--;
+            GpxNode previous = nodes[node.previous], next = nodes[node.next];
+            previous.next = node.next;
+            next.previous = node.previous;
+            if (previous.previous >= 0) pushGpxCandidate(source, nodes, candidates, node.previous);
+            if (next.next >= 0) pushGpxCandidate(source, nodes, candidates, node.next);
+        }
+        double[][] result = new double[count][2];
+        int index = 0, output = 0, lastIndex = -1;
+        while (index >= 0) {
+            result[output++] = source[index].clone();
+            lastIndex = index;
+            index = nodes[index].next;
+        }
+        if (output != count || lastIndex != source.length - 1) throw new IllegalStateException("GPX 路线抽稀结果无效");
+        return result;
+    }
+
+    private static void pushGpxCandidate(double[][] source, GpxNode[] nodes, PriorityQueue<GpxCandidate> candidates, int index) {
+        GpxNode node = nodes[index];
+        node.version++;
+        double[] current = source[index];
+        double[] previous = source[node.previous];
+        double[] next = source[node.next];
+        double toPrevious = RouteEngine.distanceMeters(current[0], current[1], previous[0], previous[1]);
+        double toNext = RouteEngine.distanceMeters(current[0], current[1], next[0], next[1]);
+        double previousBearing = Math.toRadians(RouteEngine.bearingDegrees(current[0], current[1], previous[0], previous[1]));
+        double nextBearing = Math.toRadians(RouteEngine.bearingDegrees(current[0], current[1], next[0], next[1]));
+        double ax = toPrevious * Math.sin(previousBearing), ay = toPrevious * Math.cos(previousBearing);
+        double bx = toNext * Math.sin(nextBearing), by = toNext * Math.cos(nextBearing);
+        double area = Math.abs(ax * by - ay * bx) * 0.5;
+        candidates.add(new GpxCandidate(index, node.version, area));
     }
 
     private static void appendGpxPoint(StringBuilder xml, double[] point) {
@@ -273,6 +370,7 @@ public final class MainActivity extends Activity {
             if (MockLocationService.isRunning()) { setError("请先停止模拟，再获取真实位置"); return; }
             locateRealPosition(); return;
         }
+        if ("probe".equals(action)) { startLocationProbeNow(); return; }
         if ("fixed".equals(action)) {
             try {
                 if (MockLocationService.isRunning() && !MockLocationService.isFixedRunning()) throw new IllegalStateException("请先停止路线模拟");
@@ -357,6 +455,93 @@ public final class MainActivity extends Activity {
         } catch (JSONException ignored) { }
     }
 
+    private void startLocationProbeNow() {
+        if (!MockLocationService.isRunning()) { sendProbeError("请先启动定点或路线模拟，再开始回读测试"); return; }
+        stopLocationProbeInternal("", false);
+        probeActive = true;
+        probeCount = 0;
+        probeLocation = null;
+        probeListener = new LocationListener() {
+            @Override public void onLocationChanged(Location value) {
+                if (!probeActive || value == null) return;
+                if (!MockLocationService.isRunning()) {
+                    stopLocationProbeInternal("模拟已结束，回读监听已结束", true);
+                    return;
+                }
+                boolean mock = Build.VERSION.SDK_INT >= 31 ? value.isMock() : value.isFromMockProvider();
+                try {
+                    JSONObject result = new JSONObject()
+                        .put("type", "probeLocation")
+                        .put("latitude", value.getLatitude())
+                        .put("longitude", value.getLongitude())
+                        .put("provider", value.getProvider() == null ? "unknown" : value.getProvider())
+                        .put("mock", mock)
+                        .put("accuracy", value.hasAccuracy() ? value.getAccuracy() : JSONObject.NULL)
+                        .put("speedMps", value.hasSpeed() ? value.getSpeed() : JSONObject.NULL)
+                        .put("timestamp", value.getTime());
+                    probeLocation = result;
+                    probeCount++;
+                    sendEvent(result);
+                } catch (JSONException ignored) { }
+            }
+            @Override public void onStatusChanged(String provider, int status, Bundle extras) { }
+            @Override public void onProviderEnabled(String provider) { }
+            @Override public void onProviderDisabled(String provider) { }
+        };
+        boolean subscribed = false;
+        for (String provider : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
+            try {
+                locations.requestLocationUpdates(provider, 0, 0, probeListener, Looper.getMainLooper());
+                subscribed = true;
+            } catch (IllegalArgumentException ignored) {
+                // A device may omit the network provider; keep any provider that did subscribe.
+            } catch (SecurityException e) {
+                stopLocationProbeInternal("定位回读权限不可用，请检查精确位置权限", true);
+                return;
+            }
+        }
+        if (!subscribed) {
+            stopLocationProbeInternal("系统未提供可回读的 GPS／网络测试提供者", true);
+            return;
+        }
+        sendProbeStatus("正在监听 GPS／网络回调；等待系统位置更新");
+        probeMonitor = new Runnable() {
+            @Override public void run() {
+                if (!probeActive) return;
+                if (!MockLocationService.isRunning()) {
+                    stopLocationProbeInternal("模拟已结束，回读监听已结束", true);
+                } else main.postDelayed(this, 500);
+            }
+        };
+        main.postDelayed(probeMonitor, 500);
+    }
+
+    private void stopLocationProbeInternal(String reason, boolean notify) {
+        if (probeMonitor != null) { main.removeCallbacks(probeMonitor); probeMonitor = null; }
+        if (probeListener != null) {
+            try { locations.removeUpdates(probeListener); } catch (RuntimeException ignored) { }
+            probeListener = null;
+        }
+        boolean wasActive = probeActive;
+        probeActive = false;
+        probeCount = 0;
+        probeLocation = null;
+        if (notify && (wasActive || reason.length() > 0)) {
+            try { sendEvent(new JSONObject().put("type", "probeStopped").put("message", reason)); }
+            catch (JSONException ignored) { }
+        }
+    }
+
+    private void sendProbeStatus(String text) {
+        try { sendEvent(new JSONObject().put("type", "probeStatus").put("active", probeActive).put("message", text)); }
+        catch (JSONException ignored) { }
+    }
+
+    private void sendProbeError(String text) {
+        try { sendEvent(new JSONObject().put("type", "probeError").put("message", text)); }
+        catch (JSONException ignored) { }
+    }
+
     private void stopLocationUpdates() {
         locationGeneration++;
         locating = false;
@@ -394,8 +579,7 @@ public final class MainActivity extends Activity {
                         }
                         bytes = output.toByteArray();
                     }
-                    JSONArray points = parseGpx(new String(bytes, StandardCharsets.UTF_8));
-                    sendEvent(new JSONObject().put("type", "routeImported").put("points", points));
+                    sendEvent(parseGpx(new String(bytes, StandardCharsets.UTF_8)));
                 } catch (Exception e) { setError(message(e)); }
             }, "gpx-import").start();
         } else if (requestCode == EXPORT_GPX && pendingExport.length() > 0) {
@@ -411,28 +595,83 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private static JSONArray parseGpx(String xml) throws Exception {
+    private static boolean gpxNamespace(String namespace) {
+        return namespace == null || namespace.length() == 0 || GPX_NAMESPACE.equals(namespace);
+    }
+
+    private static int gpxInteger(String value, int maximum) {
+        if (value == null || !value.matches("[0-9]+")) throw new IllegalArgumentException("不支持或无效的 RouteLab 路线标记");
+        try {
+            int result = Integer.parseInt(value);
+            if (result < 0 || result > maximum) throw new NumberFormatException();
+            return result;
+        } catch (NumberFormatException e) { throw new IllegalArgumentException("不支持或无效的 RouteLab 路线标记"); }
+    }
+
+    private static JSONObject parseGpx(String xml) throws Exception {
         if (xml.toUpperCase(java.util.Locale.ROOT).contains("<!DOCTYPE")) throw new IllegalArgumentException("GPX 文件含不支持的 XML 声明");
         XmlPullParser parser = Xml.newPullParser();
+        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true);
         parser.setInput(new StringReader(xml));
         List<double[]> tracks = new ArrayList<double[]>(), routes = new ArrayList<double[]>(), waypoints = new ArrayList<double[]>();
-        int count = 0;
+        List<String> names = new ArrayList<String>(), namespaces = new ArrayList<String>();
+        JSONObject geometry = null;
+        int count = 0, trackCount = 0, markerTrack = 0, currentTrack = 0, trackDepth = -1, markerDepth = -1, outsideTrackPoints = 0;
         for (int event = parser.getEventType(); event != XmlPullParser.END_DOCUMENT; event = parser.next()) {
+            if (event == XmlPullParser.END_TAG) {
+                if (parser.getDepth() == markerDepth) markerDepth = -1;
+                if (parser.getDepth() == trackDepth) { currentTrack = 0; trackDepth = -1; }
+                if (!names.isEmpty()) { names.remove(names.size() - 1); namespaces.remove(namespaces.size() - 1); }
+                continue;
+            }
             if (event != XmlPullParser.START_TAG) continue;
-            String name = parser.getName();
-            if (!"trkpt".equals(name) && !"rtept".equals(name) && !"wpt".equals(name)) continue;
+            String name = parser.getName(), namespace = parser.getNamespace();
+            int depth = parser.getDepth();
+            if (markerDepth >= 0 && depth > markerDepth) throw new IllegalArgumentException("不支持或无效的 RouteLab 路线标记");
+            if (gpxNamespace(namespace) && "trk".equals(name)) { trackCount++; currentTrack = trackCount; trackDepth = depth; }
+            if (ROUTELAB_GPX_NAMESPACE.equals(namespace)) {
+                int parent = names.size() - 1;
+                boolean validLocation = parent == 2 && "extensions".equals(names.get(parent)) && gpxNamespace(namespaces.get(parent))
+                    && "trk".equals(names.get(parent - 1)) && gpxNamespace(namespaces.get(parent - 1))
+                    && "gpx".equals(names.get(0)) && gpxNamespace(namespaces.get(0));
+                String closed = parser.getAttributeValue(null, "closed"), sampled = parser.getAttributeValue(null, "sampled");
+                if (geometry != null || !"effective-track".equals(name) || !validLocation || currentTrack == 0
+                    || !"effective".equals(parser.getAttributeValue(null, "kind")) || !"1".equals(parser.getAttributeValue(null, "version"))
+                    || (!"true".equals(closed) && !"false".equals(closed))
+                    || (sampled != null && !"true".equals(sampled) && !"false".equals(sampled))) throw new IllegalArgumentException("不支持或无效的 RouteLab 路线标记");
+                int offset = gpxInteger(parser.getAttributeValue(null, "source-offset-meters"), 5);
+                geometry = new JSONObject().put("kind", "effective").put("version", 1).put("closed", "true".equals(closed))
+                    .put("sourceOffsetMeters", offset).put("sampled", "true".equals(sampled));
+                String sourceCount = parser.getAttributeValue(null, "source-point-count");
+                if (sourceCount != null) geometry.put("sourcePointCount", gpxInteger(sourceCount, 120000));
+                markerTrack = currentTrack; markerDepth = depth;
+            }
+            names.add(name); namespaces.add(namespace);
+            if (!gpxNamespace(namespace) || (!"trkpt".equals(name) && !"rtept".equals(name) && !"wpt".equals(name))) continue;
             if (++count > 5000) throw new IllegalArgumentException("GPX 最多支持 5000 个路线点");
             double lat = Double.parseDouble(parser.getAttributeValue(null, "lat"));
             double lon = Double.parseDouble(parser.getAttributeValue(null, "lon"));
+            if (!Double.isFinite(lat) || !Double.isFinite(lon) || Math.abs(lat) > 85 || Math.abs(lon) > 180) throw new IllegalArgumentException("GPX 路线坐标无效");
             List<double[]> list = "trkpt".equals(name) ? tracks : "rtept".equals(name) ? routes : waypoints;
             list.add(new double[]{lat, lon});
+            if ("trkpt".equals(name) && currentTrack == 0) outsideTrackPoints++;
         }
         List<double[]> selected = !tracks.isEmpty() ? tracks : !routes.isEmpty() ? routes : waypoints;
         double[][] coordinates = selected.toArray(new double[0][]);
-        new RouteEngine(coordinates, false);
+        if (geometry != null) {
+            if (trackCount != 1 || markerTrack != 1 || tracks.isEmpty() || outsideTrackPoints != 0) throw new IllegalArgumentException("有效轨迹标记需要唯一轨迹");
+            int sourceCount = geometry.has("sourcePointCount") ? geometry.getInt("sourcePointCount") : coordinates.length;
+            if (sourceCount < coordinates.length || sourceCount < 2) throw new IllegalArgumentException("RouteLab 原始点数标记无效");
+            geometry.put("sourcePointCount", sourceCount);
+            boolean closed = geometry.getBoolean("closed");
+            if (closed && (coordinates.length < 2 || RouteEngine.distanceMeters(coordinates[0][0], coordinates[0][1], coordinates[coordinates.length - 1][0], coordinates[coordinates.length - 1][1]) > 0.0001)) throw new IllegalArgumentException("闭合有效轨迹缺少闭合点");
+            RouteEngine.fromEffective(coordinates, closed);
+        } else new RouteEngine(coordinates, false);
         JSONArray result = new JSONArray();
         for (double[] p : coordinates) result.put(new JSONArray().put(p[0]).put(p[1]));
-        return result;
+        JSONObject imported = new JSONObject().put("type", "routeImported").put("points", result);
+        if (geometry != null) imported.put("geometry", geometry);
+        return imported;
     }
 
     private void setError(String text) {
@@ -466,6 +705,7 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(state);
     }
     @Override protected void onDestroy() {
+        stopLocationProbeInternal("页面关闭，回读已停止", false);
         stopLocationUpdates();
         if (web != null) { web.removeJavascriptInterface("Android"); web.destroy(); web = null; }
         super.onDestroy();

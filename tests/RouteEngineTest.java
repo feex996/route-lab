@@ -34,7 +34,51 @@ public final class RouteEngineTest {
         RouteEngine closed = new RouteEngine(new double[][]{{0,0},{0,.01}}, true);
         near(closed.lengthMeters(), east.lengthMeters()*2, 1e-7, "loop length");
         near(closed.sample(closed.lengthMeters()).longitude, 0, 1e-12, "loop endpoint");
-        near(closed.sample(east.lengthMeters()).longitude, .01, 1e-12, "exact boundary");
+        RouteEngine seamRounded = new RouteEngine(new double[][]{{0,0},{0,.003},{.003,.003},{.003,0}}, true, 0);
+        double[][] seamPoints = seamRounded.routePoints();
+        near(seamPoints[0][0], 0, 1e-12, "closed seam preserves requested start latitude");
+        near(seamPoints[0][1], 0, 1e-12, "closed seam preserves requested start longitude");
+        near(seamPoints[seamPoints.length - 1][0], 0, 1e-12, "closed seam preserves repeated start latitude");
+        near(seamPoints[seamPoints.length - 1][1], 0, 1e-12, "closed seam preserves repeated start longitude");
+        double seamOutBearing = RouteEngine.bearingDegrees(seamPoints[0][0], seamPoints[0][1], seamPoints[1][0], seamPoints[1][1]);
+        double seamInBearing = RouteEngine.bearingDegrees(seamPoints[seamPoints.length - 2][0], seamPoints[seamPoints.length - 2][1], seamPoints[seamPoints.length - 1][0], seamPoints[seamPoints.length - 1][1]);
+        yes(Math.abs(((seamOutBearing - seamInBearing + 540) % 360) - 180) < 3.0, "closed seam has continuous tangent");
+        RouteEngine reversal = new RouteEngine(new double[][]{{0,0},{0,.002},{0,0}}, false, 2);
+        boolean reversalRetained = false;
+        for (double[] p : reversal.routePoints()) if (RouteEngine.distanceMeters(p[0], p[1], 0, .002) < 2.1) reversalRetained = true;
+        yes(reversalRetained, "offset resampling retains reversal vertex");
+        RouteEngine rounded = new RouteEngine(new double[][]{{0,0},{0,.001},{.001,.001}}, false, 0);
+        yes(rounded.pointCount() > 3, "right-angle corner expanded into a curve");
+        near(rounded.sample(0).latitude, 0, 1e-12, "rounded open route preserves start");
+        near(rounded.sample(rounded.lengthMeters()).longitude, .001, 1e-10, "rounded open route preserves end");
+        boolean cornerRetained = false;
+        for (double[] p : rounded.routePoints()) if (RouteEngine.distanceMeters(p[0],p[1],0,.001) < 0.05) cornerRetained = true;
+        yes(!cornerRetained, "square control corner removed from effective geometry");
+        double east200m = 200.0 / 111195.0802335329;
+        double turnRad = Math.toRadians(260.0);
+        double hairpinEndLat = Math.cos(turnRad) * east200m;
+        double hairpinEndLon = east200m + Math.sin(turnRad) * east200m;
+        RouteEngine hairpin = new RouteEngine(new double[][]{{0,0},{0,east200m},{hairpinEndLat,hairpinEndLon}}, false, 0);
+        double[][] hairpinPoints = hairpin.routePoints();
+        yes(hairpinPoints.length >= 30, "near-hairpin Bézier samples follow curve length, not endpoint chord: " + hairpinPoints.length);
+        double maxHairpinTurn = 0, previousHairpinBearing = RouteEngine.bearingDegrees(hairpinPoints[0][0],hairpinPoints[0][1],hairpinPoints[1][0],hairpinPoints[1][1]);
+        for (int i = 2; i < hairpinPoints.length; i++) {
+            double bearing = RouteEngine.bearingDegrees(hairpinPoints[i-1][0],hairpinPoints[i-1][1],hairpinPoints[i][0],hairpinPoints[i][1]);
+            maxHairpinTurn = Math.max(maxHairpinTurn, Math.abs(((bearing - previousHairpinBearing + 540) % 360) - 180));
+            previousHairpinBearing = bearing;
+        }
+        yes(maxHairpinTurn < 10.0, "near-hairpin effective path avoids abrupt per-sample heading changes: " + maxHairpinTurn);
+        RouteEngine straightBase = new RouteEngine(new double[][]{{0,0},{0,.003}}, false, 0);
+        RouteEngine shifted = new RouteEngine(new double[][]{{0,0},{0,.003}}, false, 2);
+        near(shifted.sample(0).latitude, 0, 1e-12, "offset route preserves open start");
+        near(shifted.sample(shifted.lengthMeters()).longitude, .003, 1e-10, "offset route preserves open end");
+        double maxSideMeters = 0;
+        for (double[] p : shifted.routePoints()) maxSideMeters = Math.max(maxSideMeters, Math.abs(p[0]) * Math.PI / 180 * 6371008.8);
+        yes(maxSideMeters > 0.5 && maxSideMeters <= 2.05, "lateral offset stays within configured amplitude");
+        yes(shifted.lengthMeters() > straightBase.lengthMeters(), "smooth offset contributes to traveled distance");
+        RouteEngine shiftedAgain = new RouteEngine(new double[][]{{0,0},{0,.003}}, false, 2);
+        near(shifted.sample(shifted.lengthMeters()*.37).latitude, shiftedAgain.sample(shiftedAgain.lengthMeters()*.37).latitude, 1e-12, "offset geometry deterministic");
+        rejects(() -> new RouteEngine(new double[][]{{0,0},{0,.001}}, false, 6), "offset range");
         RouteEngine alreadyClosed = new RouteEngine(new double[][]{{0,0},{0,.01},{0,0}}, true);
         yes(alreadyClosed.pointCount() == 3, "no duplicate closing point");
         RouteEngine duplicates = new RouteEngine(new double[][]{{0,0},{0,0},{0,.01},{0,.01}}, false);
@@ -52,6 +96,7 @@ public final class RouteEngineTest {
         rejects(() -> new RouteEngine(new double[][]{{86,0},{0,1}}, false), "latitude range");
         rejects(() -> new RouteEngine(new double[][]{{0,181},{0,1}}, false), "longitude range");
         rejects(() -> new RouteEngine(new double[][]{{0,0},{0,180}}, false), "long or antipodal segment");
+        rejects(() -> new RouteEngine(new double[][]{{0,0},{0,2.0}}, false, 5), "reject oversized route before geometry sampling");
         rejects(() -> east.sample(Double.POSITIVE_INFINITY), "infinite distance");
         rejects(() -> east.sample(Double.NaN), "NaN distance");
         for (int i=0; i<=1000; i++) {
@@ -62,8 +107,10 @@ public final class RouteEngineTest {
         String valid = "{\"points\":[[39,116],[39.001,116]],\"closed\":true,\"paceSeconds\":360,\"laps\":3,\"startDelaySeconds\":0}";
         AppPlan plan = AppPlan.parse(valid);
         near(plan.speedMps(), 1000.0/360, 1e-12, "pace speed");
-        near(plan.totalMeters(), north.lengthMeters()*6, 1e-6, "total loop distance");
+        near(plan.totalMeters(), plan.route.lengthMeters()*3, 1e-6, "total loop distance uses effective route");
         near(AppPlan.parse(plan.toJson().toString()).totalMeters(),plan.totalMeters(),1e-6,"plan JSON roundtrip");
+        yes(plan.routeOffsetMeters == 2, "legacy plan defaults to two-meter route offset");
+        yes(AppPlan.parse(plan.toJson().toString()).routeOffsetMeters == 2, "route offset JSON roundtrip");
         rejects(() -> AppPlan.parse(new JSONObject(valid).put("paceSeconds",119).toString()),"too fast");
         rejects(() -> AppPlan.parse(new JSONObject(valid).put("paceSeconds",1801).toString()),"too slow");
         rejects(() -> AppPlan.parse(new JSONObject(valid).put("laps",0).toString()),"zero laps");
@@ -90,6 +137,14 @@ public final class RouteEngineTest {
         rejects(() -> AppPlan.parse(new JSONObject(valid).put("paceVariationPercent", JSONObject.NULL).toString()), "null variation");
         rejects(() -> AppPlan.parse(new JSONObject(valid).put("paceVariationPercent", true).toString()), "boolean variation");
         rejects(() -> AppPlan.parse(new JSONObject(valid).put("paceVariationPercent", "invalid").toString()), "malformed variation");
+        for (int amount : new int[]{0, 1, 2, 5}) {
+            AppPlan offsetPlan = AppPlan.parse(new JSONObject(valid).put("routeOffsetMeters", amount).toString());
+            yes(offsetPlan.routeOffsetMeters == amount, "accepted route offset " + amount);
+            yes(AppPlan.parse(offsetPlan.toJson().toString()).routeOffsetMeters == amount, "route offset JSON roundtrip " + amount);
+        }
+        for (Object invalid : new Object[]{-1, 6, 2.5, JSONObject.NULL, true, "invalid"}) {
+            rejects(() -> AppPlan.parse(new JSONObject(valid).put("routeOffsetMeters", invalid).toString()), "invalid route offset " + invalid);
+        }
         JSONObject legacy = new JSONObject(valid);
         legacy.remove("startDelaySeconds");
         AppPlan defaultDelay = AppPlan.parse(legacy.toString());

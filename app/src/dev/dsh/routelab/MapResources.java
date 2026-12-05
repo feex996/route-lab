@@ -75,7 +75,7 @@ public final class MapResources {
             connection.setConnectTimeout(6000);
             connection.setReadTimeout(6000);
             connection.setInstanceFollowRedirects(false);
-            connection.setRequestProperty("User-Agent", "RouteLab/1.0.4 (Android; local route planner)");
+            connection.setRequestProperty("User-Agent", "RouteLab/1.0.6 (Android; local route planner)");
             connection.setRequestProperty("Accept", "image/png,image/jpeg");
             if (connection.getResponseCode() != 200) throw new IOException("Map HTTP " + connection.getResponseCode());
             byte[] bytes;

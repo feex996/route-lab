@@ -61,7 +61,7 @@ def main():
             '-storepass', 'route-lab-local', '-keypass', 'route-lab-local', '-alias', 'route-lab',
             '-dname', 'CN=Route Lab Local Build', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000')
         keystore.chmod(0o600)
-    output = BUILD / 'outputs' / 'route-lab-1.0.4.apk'
+    output = BUILD / 'outputs' / 'route-lab-1.0.6.apk'
     run('apksigner', 'sign', '--ks', keystore, '--ks-key-alias', 'route-lab',
         '--ks-pass', 'pass:route-lab-local', '--key-pass', 'pass:route-lab-local',
         '--out', output, BUILD / 'aligned.apk')

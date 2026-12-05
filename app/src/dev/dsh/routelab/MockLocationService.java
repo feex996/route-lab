@@ -194,7 +194,9 @@ public final class MockLocationService extends Service {
     private String routeNotice() {
         if (isPaused) return waiting ? "起跑倒计时已暂停，正在保持起点" : "已暂停，正在保持当前位置";
         if (waiting) return String.format(Locale.CHINA, "起跑倒计时 %.1f 秒，正在保持起点", countdown);
-        return plan.paceVariationPercent > 0 ? "正在输出平滑变化的模拟定位" : "正在输出系统模拟定位";
+        return plan.routeOffsetMeters > 0
+            ? String.format(Locale.CHINA, "正在输出圆角路线，平滑偏移约 ±%d 米（系统模拟定位）", plan.routeOffsetMeters)
+            : "正在输出圆角路线（系统模拟定位）";
     }
 
     private void beginFixed(FixedPosition next) {

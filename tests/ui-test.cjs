@@ -36,6 +36,10 @@ function harness(native = false, initial = {}, immediate = true) {
   const clock = class extends Date { static now() { return epoch + time; } };
   let randomSeed = 123456789;
   const seededMath = Object.create(Math);
+  let geometryMathCalls = 0;
+  for (const name of ['sin', 'cos', 'atan2', 'asin']) {
+    seededMath[name] = (...args) => { geometryMathCalls++; return Math[name](...args); };
+  }
   seededMath.random = () => { randomSeed = (1664525 * randomSeed + 1013904223) >>> 0; return randomSeed / 4294967296; };
   window.Android = undefined;
   if (native) window.Android = {
@@ -96,7 +100,7 @@ function harness(native = false, initial = {}, immediate = true) {
     element.dispatchEvent(new window.Event('change'));
     await Promise.resolve(); await Promise.resolve();
   };
-  return { window, document, byId, click, input, tick, flush, event, current, calls, memory, map, tileLayers, markers, polylinePaths, pick, blobs, importFile, now: () => clock.now() };
+  return { window, document, byId, click, input, tick, flush, event, current, calls, memory, map, tileLayers, markers, polylinePaths, pick, blobs, importFile, now: () => clock.now(), geometryMathCalls: () => geometryMathCalls };
 }
 
 const a = harness();
@@ -592,6 +596,67 @@ check(JSON.stringify(previewFive.polylinePaths.at(-1)[0])===JSON.stringify(previ
 const exportOffset = harness(true);
 exportOffset.click('sample'); exportOffset.input('route-offset',5); exportOffset.click('export');
 check(exportOffset.calls.some(c=>c[0]==='export' && c[1].routeOffsetMeters===5), 'native GPX export receives the selected offset plan');
+// Route metrics and preview lookups must not rescan every effective sample on each poll.
+const longPreview = harness(false,{savedPlan:{...geometrySettings,points:[[0,0],[0,1.6]]}});
+check(longPreview.polylinePaths.at(-1).length > 30000, 'performance fixture contains over thirty thousand effective samples');
+let mathBefore = longPreview.geometryMathCalls();
+longPreview.tick(1000);
+let pollMathCalls = longPreview.geometryMathCalls() - mathBefore;
+const idleMathCalls = pollMathCalls, movingMathCalls = [];
+check(pollMathCalls < 128, 'unchanged long-route poll reuses cached distance (' + pollMathCalls + ' geometry math calls)');
+longPreview.click('start');
+for (const advance of [1000, 100000, 500000]) {
+  mathBefore = longPreview.geometryMathCalls(); longPreview.tick(advance);
+  pollMathCalls = longPreview.geometryMathCalls() - mathBefore; movingMathCalls.push(pollMathCalls);
+  check(pollMathCalls < 128, 'moving long-route preview uses indexed lookup (' + pollMathCalls + ' geometry math calls)');
+}
+console.log('PERF: ' + longPreview.polylinePaths.at(-1).length + ' effective samples; geometry math calls per poll: idle=' + idleMathCalls + ', moving=' + movingMathCalls.join('/'));
+check(longPreview.byId('current-coordinates').textContent.includes('0.000000'), 'indexed equatorial preview stays on expected latitude');
+longPreview.click('pause');
+const longPausedCoordinates = longPreview.byId('current-coordinates').textContent;
+longPreview.tick(10000);
+check(longPreview.byId('current-coordinates').textContent === longPausedCoordinates, 'indexed long preview holds exact coordinate during pause');
+longPreview.click('pause'); longPreview.tick(1000000000);
+check(longPreview.byId('progress').value === 1 && longPreview.byId('current-coordinates').textContent.includes('1.600000'), 'indexed long preview completes at exact final point');
+longPreview.click('stop');
+longPreview.input('route-offset', 0);
+check(longPreview.polylinePaths.at(-1).length === 2, 'geometry setting changes invalidate the distance index');
+longPreview.click('start'); longPreview.tick(1000);
+check(longPreview.byId('current-coordinates').textContent.includes('0.000000'), 'new preview uses replacement geometry after cache invalidation');
+const indexedPreview = harness(false,{savedPlan:{...geometrySettings,geometryMode:'effective',sourceOffsetMeters:0,routeOffsetMeters:0,points:[[0,0],[0,.001],[0,.002],[0,.003]]}});
+indexedPreview.click('start');
+const segmentMs = 6371008.8 * Math.PI / 180 * .001 * 360;
+let previousFraction = 0;
+for (const fraction of [.5, 1, 1.5, 2, 2.999, 3]) {
+  indexedPreview.tick(segmentMs * (fraction - previousFraction)); previousFraction = fraction;
+  check(indexedPreview.byId('current-coordinates').textContent === 'WGS84  0.000000, ' + (.001 * fraction).toFixed(6), 'indexed lookup interpolates exact equatorial segment or endpoint: ' + fraction);
+}
+const indexedLoop = harness(false,{savedPlan:{...geometrySettings,closed:true,laps:2,geometryMode:'effective',sourceOffsetMeters:0,routeOffsetMeters:0,points:[[0,0],[0,.001],[0,.002],[0,0]]}});
+indexedLoop.click('start'); indexedLoop.tick(segmentMs * 4);
+check(indexedLoop.byId('current-coordinates').textContent === 'WGS84  0.000000, 0.000000' && indexedLoop.byId('progress').value > .49 && indexedLoop.byId('progress').value < .51, 'indexed loop crosses the lap boundary without completing early');
+indexedLoop.tick(segmentMs * 4 + 1);
+check(indexedLoop.byId('progress').value === 1 && indexedLoop.byId('current-coordinates').textContent === 'WGS84  0.000000, 0.000000', 'indexed loop completes at its exact closed endpoint');
+
+// A rejected draft must leave the previously restored plan and settings intact.
+for (const badDraft of [
+  {virtualStart:{latitude:null,longitude:120},planningRoute:true},
+  {virtualStart:{latitude:31,longitude:121},planningRoute:true},
+  {virtualStart:{latitude:0,longitude:0},planningRoute:'false'},
+  {virtualStart:{latitude:0,longitude:0},planningRoute:true,paceSeconds:null},
+  {virtualStart:{latitude:0,longitude:0},planningRoute:true,laps:0},
+  {virtualStart:{latitude:0,longitude:0},planningRoute:true,closed:'false'},
+  {virtualStart:{latitude:0,longitude:0},planningRoute:true,paceVariationPercent:false},
+  {virtualStart:{latitude:0,longitude:0},planningRoute:true,routeOffsetMeters:true},
+  {virtualStart:{latitude:0,longitude:0},planningRoute:true,points:null}
+]) {
+  const {virtualStart, planningRoute, ...settings} = badDraft;
+  const draftRecovery = harness(true,{savedPlan:route,savedDraft:{plan:{...route,points:[[0,0],[0,.001]],...settings},virtualStart,planningRoute}});
+  draftRecovery.click('export');
+  const recoveredPlan = draftRecovery.calls.filter(call => call[0] === 'export').at(-1)?.[1];
+  check(!!recoveredPlan && JSON.stringify(recoveredPlan.points) === JSON.stringify(route.points), 'invalid draft preserves saved route: ' + JSON.stringify(badDraft));
+  check(draftRecovery.byId('pace').value === '6:00' && draftRecovery.byId('laps').value === '1' && draftRecovery.byId('closed').checked, 'invalid draft preserves saved settings');
+  check(draftRecovery.byId('virtual-start-readout').hidden, 'invalid draft does not install a virtual anchor');
+}
 async function gpxRoundtripTests() {
   const settings = { points:[[0,0],[0,.003]], closed:false, paceSeconds:360, laps:1, paceVariationPercent:0, routeOffsetMeters:2, startDelaySeconds:0 };
   const origin = harness(false,{savedPlan:settings});

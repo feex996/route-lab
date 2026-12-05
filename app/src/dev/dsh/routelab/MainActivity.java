@@ -36,9 +36,7 @@ import java.io.OutputStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
-import java.util.PriorityQueue;
 
 public final class MainActivity extends Activity {
     private static final int PERMISSIONS = 71, IMPORT_GPX = 81, EXPORT_GPX = 82;
@@ -243,7 +241,7 @@ public final class MainActivity extends Activity {
             main.post(() -> {
                 try {
                     AppPlan plan = AppPlan.parse(text);
-                    double[][] effective = plan.route.routePoints(), exported = limitGpxPoints(effective, 5000);
+                    double[][] effective = plan.route.routePoints(), exported = GpxSampler.limitPoints(effective, 5000);
                     int sourceOffset = "effective".equals(plan.geometryMode) ? plan.sourceOffsetMeters : plan.routeOffsetMeters;
                     StringBuilder xml = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"RouteLab\" xmlns=\"" + GPX_NAMESPACE + "\" xmlns:routeLab=\"" + ROUTELAB_GPX_NAMESPACE + "\"><trk><name>轨迹模拟器路线</name><extensions><routeLab:effective-track kind=\"effective\" version=\"1\" closed=\"");
                     xml.append(plan.closed).append("\" source-offset-meters=\"").append(sourceOffset)
@@ -258,76 +256,6 @@ public final class MainActivity extends Activity {
                 } catch (Exception e) { setError(message(e)); }
             });
         }
-    }
-
-    private static final class GpxNode {
-        int previous, next, version;
-        boolean removed;
-        GpxNode(int previous, int next) { this.previous = previous; this.next = next; }
-    }
-
-    private static final class GpxCandidate {
-        final int index, version;
-        final double area;
-        GpxCandidate(int index, int version, double area) { this.index = index; this.version = version; this.area = area; }
-    }
-
-    private static double[][] limitGpxPoints(double[][] source, int limit) {
-        if (source == null || source.length < 2) throw new IllegalArgumentException("GPX 路线点不足");
-        if (limit < 2) throw new IllegalArgumentException("GPX 点数上限无效");
-        if (source.length <= limit) {
-            double[][] copy = new double[source.length][2];
-            for (int i = 0; i < source.length; i++) copy[i] = source[i].clone();
-            return copy;
-        }
-        final GpxNode[] nodes = new GpxNode[source.length];
-        for (int i = 0; i < source.length; i++) nodes[i] = new GpxNode(i - 1, i + 1 < source.length ? i + 1 : -1);
-        PriorityQueue<GpxCandidate> candidates = new PriorityQueue<GpxCandidate>(Math.min(source.length, 8192), new Comparator<GpxCandidate>() {
-            @Override public int compare(GpxCandidate a, GpxCandidate b) {
-                int areaOrder = Double.compare(a.area, b.area);
-                return areaOrder != 0 ? areaOrder : Integer.compare(a.index, b.index);
-            }
-        });
-        for (int i = 1; i < source.length - 1; i++) pushGpxCandidate(source, nodes, candidates, i);
-        int count = source.length;
-        while (count > limit) {
-            GpxCandidate candidate = candidates.poll();
-            if (candidate == null) throw new IllegalArgumentException("GPX 路线无法抽稀到点数上限");
-            GpxNode node = nodes[candidate.index];
-            if (node.removed || node.version != candidate.version) continue;
-            node.removed = true;
-            count--;
-            GpxNode previous = nodes[node.previous], next = nodes[node.next];
-            previous.next = node.next;
-            next.previous = node.previous;
-            if (previous.previous >= 0) pushGpxCandidate(source, nodes, candidates, node.previous);
-            if (next.next >= 0) pushGpxCandidate(source, nodes, candidates, node.next);
-        }
-        double[][] result = new double[count][2];
-        int index = 0, output = 0, lastIndex = -1;
-        while (index >= 0) {
-            result[output++] = source[index].clone();
-            lastIndex = index;
-            index = nodes[index].next;
-        }
-        if (output != count || lastIndex != source.length - 1) throw new IllegalStateException("GPX 路线抽稀结果无效");
-        return result;
-    }
-
-    private static void pushGpxCandidate(double[][] source, GpxNode[] nodes, PriorityQueue<GpxCandidate> candidates, int index) {
-        GpxNode node = nodes[index];
-        node.version++;
-        double[] current = source[index];
-        double[] previous = source[node.previous];
-        double[] next = source[node.next];
-        double toPrevious = RouteEngine.distanceMeters(current[0], current[1], previous[0], previous[1]);
-        double toNext = RouteEngine.distanceMeters(current[0], current[1], next[0], next[1]);
-        double previousBearing = Math.toRadians(RouteEngine.bearingDegrees(current[0], current[1], previous[0], previous[1]));
-        double nextBearing = Math.toRadians(RouteEngine.bearingDegrees(current[0], current[1], next[0], next[1]));
-        double ax = toPrevious * Math.sin(previousBearing), ay = toPrevious * Math.cos(previousBearing);
-        double bx = toNext * Math.sin(nextBearing), by = toNext * Math.cos(nextBearing);
-        double area = Math.abs(ax * by - ay * bx) * 0.5;
-        candidates.add(new GpxCandidate(index, node.version, area));
     }
 
     private static void appendGpxPoint(StringBuilder xml, double[] point) {

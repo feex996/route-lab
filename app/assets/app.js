@@ -155,7 +155,26 @@
     const h = Math.sin(dlat / 2) ** 2 + Math.cos(a[0] * p) * Math.cos(b[0] * p) * Math.sin(dlon / 2) ** 2;
     return 2 * R * Math.atan2(Math.sqrt(Math.min(1, h)), Math.sqrt(Math.max(0, 1 - h)));
   }
-  let routeGeometryKey = '', routeGeometryCache = null;
+  let routeGeometryKey = '', routeGeometryCache = null, routeMetricsCache = null;
+  function cacheRouteGeometry(signature, path) {
+    const cumulative = [0];
+    for (let i = 1; i < path.length; i++) cumulative.push(cumulative[i - 1] + distance(path[i - 1], path[i]));
+    routeGeometryKey = signature; routeGeometryCache = path;
+    routeMetricsCache = { path, cumulative, length: cumulative[cumulative.length - 1] };
+    return path;
+  }
+  function coordinateAtDistance(path, cumulative, meters) {
+    if (meters <= 0) return path[0];
+    if (meters >= cumulative[cumulative.length - 1]) return path[path.length - 1];
+    let low = 1, high = cumulative.length - 1;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (cumulative[middle] < meters) low = middle + 1; else high = middle;
+    }
+    if (cumulative[low] === meters) return path[low];
+    const segment = cumulative[low] - cumulative[low - 1];
+    return interpolateGeo(path[low - 1], path[low], (meters - cumulative[low - 1]) / segment);
+  }
   function bearing(a, b) {
     const p = Math.PI / 180, lat1 = a[0] * p, lat2 = b[0] * p, dlon = (b[1] - a[1]) * p;
     const angle = Math.atan2(Math.sin(dlon) * Math.cos(lat2), Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dlon)) / p;
@@ -344,22 +363,18 @@
     const signature = JSON.stringify([plan.points, plan.closed, amplitude, plan.geometryMode || 'raw']);
     if (signature === routeGeometryKey && routeGeometryCache) return routeGeometryCache;
     let path = removeAdjacentDuplicates(plan.points.map(p => p.slice()), false);
-    if (path.length < 2) return routeGeometryCache = (routeGeometryKey = signature, path);
+    if (path.length < 2) return cacheRouteGeometry(signature, path);
     if (plan.closed && distance(path[0], path[path.length - 1]) > ROUTE_POINT_EPSILON_METERS) path.push(path[0].slice());
     const rawLength = routeLength(path);
     if (!Number.isFinite(rawLength) || rawLength > ROUTE_MAX_METERS) throw new Error('单圈路线需在 20 米至 200 公里之间');
-    if (plan.geometryMode === 'effective') {
-      routeGeometryCache = path; routeGeometryKey = signature;
-      return routeGeometryCache;
-    }
+    if (plan.geometryMode === 'effective') return cacheRouteGeometry(signature, path);
     const rounded = roundedPath(path, !!plan.closed), roundedLength = routeLength(rounded);
     if (!Number.isFinite(roundedLength) || roundedLength <= 0 || roundedLength > ROUTE_MAX_METERS) throw new Error('单圈路线需在 20 米至 200 公里之间');
     const effective = applyRouteOffset(rounded, amplitude, !!plan.closed), effectiveLength = routeLength(effective);
     if (!Number.isFinite(effectiveLength) || effectiveLength <= 0 || effectiveLength > ROUTE_MAX_METERS) throw new Error('单圈路线需在 20 米至 200 公里之间');
-    routeGeometryCache = effective; routeGeometryKey = signature;
-    return routeGeometryCache;
+    return cacheRouteGeometry(signature, effective);
   }
-  function pathLength(plan) { return routeLength(pathFor(plan)); }
+  function pathLength(plan) { pathFor(plan); return routeMetricsCache.length; }
   function normalized(input) {
     if (!Array.isArray(input) || input.length > 5000) throw new Error('路线最多支持 5000 个点');
     return input.map(p => {
@@ -600,23 +615,44 @@
     $('export').disabled = !valid;
     if (redraw) drawRoute();
   }
-  function applyPlan(plan, fit = true) {
-    const variation = plan.paceVariationPercent === undefined ? 8 : Number(plan.paceVariationPercent);
-    const delay = plan.startDelaySeconds === undefined ? 6 : Number(plan.startDelaySeconds);
-    const routeOffset = plan.routeOffsetMeters === undefined ? 2 : Number(plan.routeOffsetMeters);
-    if ((plan.startDelaySeconds !== undefined && typeof plan.startDelaySeconds !== 'number' && typeof plan.startDelaySeconds !== 'string') || (typeof plan.startDelaySeconds === 'string' && !plan.startDelaySeconds.trim()) || !Number.isInteger(delay) || delay < 0 || delay > 300) throw new Error('保存的起跑延迟无效');
-    if (plan.paceVariationPercent === null || !Number.isInteger(variation) || variation < 0 || variation > 20) throw new Error('保存的配速波动幅度无效');
-    if (plan.routeOffsetMeters === null || !Number.isInteger(routeOffset) || routeOffset < 0 || routeOffset > 5) throw new Error('保存的路线偏移无效');
+  function storedInteger(value, fallback, minimum, maximum, label) {
+    if (value === undefined) return fallback;
+    if ((typeof value !== 'number' && typeof value !== 'string') || (typeof value === 'string' && !value.trim())) throw new Error('保存的' + label + '无效');
+    const number = Number(value);
+    if (!Number.isInteger(number) || number < minimum || number > maximum) throw new Error('保存的' + label + '无效');
+    return number;
+  }
+  function applyPlan(plan, fit = true, draft = null) {
+    if (!plan || typeof plan !== 'object' || Array.isArray(plan)) throw new Error('保存的路线无效');
+    const variation = storedInteger(plan.paceVariationPercent, 8, 0, 20, '配速波动幅度');
+    const delay = storedInteger(plan.startDelaySeconds, 6, 0, 300, '起跑延迟');
+    const routeOffset = storedInteger(plan.routeOffsetMeters, 2, 0, 5, '路线偏移');
+    const pace = storedInteger(plan.paceSeconds, 360, 120, 1800, '配速');
+    const laps = storedInteger(plan.laps, 1, 1, 100, '圈数');
+    if (plan.closed !== undefined && typeof plan.closed !== 'boolean') throw new Error('保存的闭合路线设置无效');
+    const closed = plan.closed !== false;
+    if (!closed && laps !== 1) throw new Error('多圈运行需要开启闭合路线');
     const nextMode = plan.geometryMode === undefined ? 'raw' : plan.geometryMode;
     if (nextMode !== 'raw' && nextMode !== 'effective') throw new Error('保存的路线几何类型无效');
     const nextSourceOffset = nextMode === 'effective' ? (plan.sourceOffsetMeters === undefined ? routeOffset : plan.sourceOffsetMeters) : null;
-    if (nextMode === 'effective') effectiveMetadata({ kind:'effective', version:1, closed:plan.closed !== false, sourceOffsetMeters:nextSourceOffset });
-    const nextPoints = normalized(plan.points || []);
-    if (nextMode === 'effective' && plan.closed !== false && (nextPoints.length < 2 || distance(nextPoints[0], nextPoints[nextPoints.length - 1]) > ROUTE_POINT_EPSILON_METERS)) throw new Error('闭合有效轨迹缺少闭合点');
+    if (nextMode === 'effective') effectiveMetadata({ kind:'effective', version:1, closed, sourceOffsetMeters:nextSourceOffset });
+    const nextPoints = normalized(plan.points === undefined ? [] : plan.points);
+    if (nextMode === 'effective' && closed && (nextPoints.length < 2 || distance(nextPoints[0], nextPoints[nextPoints.length - 1]) > ROUTE_POINT_EPSILON_METERS)) throw new Error('闭合有效轨迹缺少闭合点');
+    let nextVirtualStart = null;
+    if (draft) {
+      if (draft.planningRoute !== undefined && typeof draft.planningRoute !== 'boolean') throw new Error('保存的路线草稿状态无效');
+      if (draft.virtualStart !== undefined && draft.virtualStart !== null) {
+        const p = normalized([[draft.virtualStart.latitude, draft.virtualStart.longitude]])[0];
+        nextVirtualStart = { latitude:p[0], longitude:p[1] };
+        if (!nextPoints.length || !samePosition(nextVirtualStart, { latitude:nextPoints[0][0], longitude:nextPoints[0][1] })) throw new Error('保存的虚拟起点与路线不一致');
+      }
+    }
+    // Commit only after the complete plan and draft metadata have passed validation.
     points = nextPoints; geometryMode = nextMode; sourceOffsetMeters = nextSourceOffset;
-    $('closed').checked = plan.closed !== false;
-    $('pace').value = paceText(Number(plan.paceSeconds) || 360);
-    $('laps').value = String(Number(plan.laps) || 1);
+    virtualStart = nextVirtualStart; planningRoute = !!(draft && draft.planningRoute);
+    $('closed').checked = closed;
+    $('pace').value = paceText(pace);
+    $('laps').value = String(laps);
     $('pace-variation').value = String(variation);
     $('route-offset').value = String(routeOffset);
     $('start-delay').value = String(delay);
@@ -761,20 +797,11 @@
     const delay = previewPlan.startDelaySeconds;
     const countdownSeconds = Math.max(0, delay - effectiveSeconds), waiting = effectiveSeconds < delay;
     const seconds = Math.max(0, effectiveSeconds - delay);
-    const length = pathLength(previewPlan), total = length * previewPlan.laps;
+    pathFor(previewPlan);
+    const { path, cumulative, length } = routeMetricsCache, total = length * previewPlan.laps;
     const meters = previewProfile.distanceAt(seconds);
-    let remaining = meters >= total ? length : meters % length;
-    const path = pathFor(previewPlan);
-    let coordinate = path[path.length - 1];
-    for (let i = 1; i < path.length; i++) {
-      const segment = distance(path[i - 1], path[i]);
-      if (remaining <= segment && segment > 0) {
-        const f = remaining / segment, a = path[i - 1], b = path[i];
-        coordinate = interpolateGeo(a, b, f); break;
-      }
-      remaining -= segment;
-    }
-    if (seconds === 0) coordinate = path[0];
+    const remaining = meters >= total ? length : meters % length;
+    const coordinate = coordinateAtDistance(path, cumulative, remaining);
     const complete = seconds >= previewProfile.totalSeconds;
     Object.assign(previewState, { waiting, countdownSeconds, distanceMeters: meters, elapsedSeconds: Math.min(seconds, previewProfile.totalSeconds), totalMeters: total, latitude: coordinate[0], longitude: coordinate[1], speedMps: waiting || previewState.paused || complete || seconds === 0 ? 0 : previewProfile.speedAt(seconds) });
     if (complete) Object.assign(previewState, { running: false, paused: false, finished: true, notice: '浏览器路线预览已完成，没有输出系统定位' });
@@ -816,13 +843,7 @@
     try {
       const draft = JSON.parse(localStorage.getItem('route-lab-draft') || 'null');
       if (draft && draft.plan && (!initial.running || initial.mode === 'fixed')) {
-        applyPlan(draft.plan);
-        if (draft.virtualStart) {
-          const p = normalized([[draft.virtualStart.latitude, draft.virtualStart.longitude]])[0];
-          virtualStart = { latitude: p[0], longitude: p[1] };
-        }
-        planningRoute = !!draft.planningRoute;
-        renderVirtualStart(); drawRoute(true);
+        applyPlan(draft.plan, true, draft);
         if (points.length === 1 && map) map.setView(points[0], 17);
         $('map-label').textContent = 'WGS84 · 已恢复路线草稿';
       }

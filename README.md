@@ -67,6 +67,14 @@ python tests/run-tests.py
 
 该入口支持 Windows/Linux 路径分隔符，Java 测试产物写入临时目录并自动清理，不会下载依赖、生成签名或构建 APK。界面测试额外检查长路线的缓存计算量、二分插值端点和多圈边界，以及无效草稿恢复不覆盖已保存路线。本轮未发布的改动与验证边界见 [优化记录](OPTIMIZATION.md)。
 
+## iOS Xcode 测试版
+
+iOS 测试工程位于 [`ios-route-test/`](<ios-route-test/>)，可在 Mac + Xcode 15/16、iOS 17 环境打开。它把路线规划、起跑延迟、配速和 GPX 时间轴回放移植为 SwiftUI 测试工具，用于驱动**自有 App 或 Xcode 调试会话**。
+
+- 详细说明：[iOS 测试版 README](<ios-route-test/README-IOS-TEST.md>)
+- 静态验证：`python3 tests/ios-port-test.py`（47 项通过；当前环境没有 macOS/Xcode，未编译 Swift 或生成 IPA）
+- 能力边界：不会修改 iPhone 全局定位，也不会向第三方 App 注入位置；Xcode 回放的位置会带软件模拟标记。
+
 ## 1.0.6 发行版构建与验证状态
 
 以下结果针对原 1.0.6 发行版，不代表当前开发改动已经完成 APK 构建或真机验证；本轮开发验证见 [优化记录](OPTIMIZATION.md)。

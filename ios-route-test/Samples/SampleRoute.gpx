@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="RouteLab iOS Test" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata><name>RouteLab sample Xcode route</name></metadata>
+  <trk><name>Sample running route</name><trkseg>
+    <trkpt lat="37.77490000" lon="-122.41940000"><time>2026-01-01T12:00:00Z</time></trkpt>
+    <trkpt lat="37.77490000" lon="-122.41940000"><time>2026-01-01T12:00:06Z</time></trkpt>
+    <trkpt lat="37.77520000" lon="-122.41900000"><time>2026-01-01T12:00:22Z</time></trkpt>
+    <trkpt lat="37.77560000" lon="-122.41850000"><time>2026-01-01T12:00:43Z</time></trkpt>
+    <trkpt lat="37.77600000" lon="-122.41810000"><time>2026-01-01T12:01:05Z</time></trkpt>
+  </trkseg></trk>
+</gpx>

@@ -1,0 +1,164 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		000000000000000000000201 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000104 /* ContentView.swift */; };
+		000000000000000000000202 /* SampleRoute.gpx in Resources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000107 /* SampleRoute.gpx */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		000000000000000000000104 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		000000000000000000000105 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		000000000000000000000106 /* RouteLabIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RouteLabIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		000000000000000000000107 /* SampleRoute.gpx */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = SampleRoute.gpx; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		000000000000000000000303 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		000000000000000000000101 = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000102 /* RouteLabIOS */,
+				000000000000000000000108 /* Samples */,
+				000000000000000000000103 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		000000000000000000000102 /* RouteLabIOS */ = {
+			isa = PBXGroup;
+			path = RouteLabIOS;
+			sourceTree = "<group>";
+			children = (
+				000000000000000000000104 /* ContentView.swift */,
+				000000000000000000000105 /* Info.plist */,
+			);
+		};
+		000000000000000000000108 /* Samples */ = {
+			isa = PBXGroup;
+			path = Samples;
+			sourceTree = "<group>";
+			children = (000000000000000000000107 /* SampleRoute.gpx */);
+		};
+		000000000000000000000103 /* Products */ = {
+			isa = PBXGroup;
+			name = Products;
+			sourceTree = "<group>";
+			children = (000000000000000000000106 /* RouteLabIOS.app */);
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		000000000000000000000401 /* RouteLabIOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 000000000000000000000602 /* Build configuration list for PBXNativeTarget "RouteLabIOS" */;
+			buildPhases = (
+				000000000000000000000301 /* Sources */,
+				000000000000000000000303 /* Frameworks */,
+				000000000000000000000302 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = RouteLabIOS;
+			productName = RouteLabIOS;
+			productReference = 000000000000000000000106 /* RouteLabIOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		000000000000000000000100 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {000000000000000000000401 = {CreatedOnToolsVersion = 16.0; }; };
+			};
+			buildConfigurationList = 000000000000000000000601 /* Build configuration list for PBXProject "RouteLabIOS" */;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = en;
+			mainGroup = 000000000000000000000101;
+			productRefGroup = 000000000000000000000103 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (000000000000000000000401 /* RouteLabIOS */);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		000000000000000000000302 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (000000000000000000000202 /* SampleRoute.gpx in Resources */);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		000000000000000000000301 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (000000000000000000000201 /* ContentView.swift in Sources */);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		000000000000000000000501 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.0; }; name = Debug; };
+		000000000000000000000502 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.0; }; name = Release; };
+		000000000000000000000503 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = RouteLabIOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.RouteLabIOSTest;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				ENABLE_PREVIEWS = YES;
+			}; name = Debug; };
+		000000000000000000000504 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = RouteLabIOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.RouteLabIOSTest;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			}; name = Release; };
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		000000000000000000000601 /* Build configuration list for PBXProject "RouteLabIOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				000000000000000000000501 /* Debug */,
+				000000000000000000000502 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		000000000000000000000602 /* Build configuration list for PBXNativeTarget "RouteLabIOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				000000000000000000000503 /* Debug */,
+				000000000000000000000504 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 000000000000000000000100 /* Project object */;
+}

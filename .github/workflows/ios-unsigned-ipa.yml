@@ -1,0 +1,36 @@
+name: Build Route Lab iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "ios-phone-install-*"
+    paths:
+      - "ios-route-test/**"
+      - "tests/ios-port-test.py"
+      - ".github/workflows/ios-unsigned-ipa.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check iOS project structure
+        run: python3 tests/ios-port-test.py
+      - name: Compile iPhone app and package unsigned IPA
+        run: bash ios-route-test/scripts/build-unsigned-ipa.sh "$RUNNER_TEMP/route-lab-ios-output"
+      - name: Upload IPA and build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: RouteLabIOS-unsigned-${{ github.sha }}
+          path: ${{ runner.temp }}/route-lab-ios-output/
+          if-no-files-found: warn
+          retention-days: 7

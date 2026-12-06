@@ -293,7 +293,7 @@ struct ContentView: View {
                 Button("设置") { setStartFromFields() }.buttonStyle(.borderedProminent).disabled(previewRunning)
             }
             if let startPoint {
-                Text(fixed("%.6f, %.6f", startPoint.latitude, startPoint.longitude))
+                Text(ContentView.fixed("%.6f, %.6f", startPoint.latitude, startPoint.longitude))
                     .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                 Button("以此起点重画路线（清除旧路线）") {
                     route = [startPoint]; choosingStart = false; message = "新路线已从虚拟起点开始，继续点地图添加途经点。"

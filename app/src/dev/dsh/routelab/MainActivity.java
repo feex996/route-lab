@@ -47,7 +47,7 @@ public final class MainActivity extends Activity {
     private WebView web;
     private SharedPreferences prefs;
     private volatile String localError = "", localNotice = "";
-    private String appVersion = "1.0.25";
+    private String appVersion = "1.0.26";
     private String pendingAction = "", pendingPlan = "", pendingFixed = "", pendingExport = "";
     private final ArrayDeque<JSONObject> pendingEvents = new ArrayDeque<JSONObject>();
     private boolean pageReady, permissionPending;

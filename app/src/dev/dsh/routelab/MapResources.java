@@ -37,7 +37,7 @@ public final class MapResources {
     @SuppressWarnings("deprecation")
     public MapResources(Context context) {
         this.context = context.getApplicationContext();
-        String version = "1.0.25";
+        String version = "1.0.26";
         try {
             String name = this.context.getPackageManager().getPackageInfo(this.context.getPackageName(), 0).versionName;
             if (name != null && name.trim().length() > 0) version = name;

@@ -8,7 +8,6 @@ import java.util.List;
 public final class RouteEngine {
     private static final double R = 6371008.8;
     private static final double CORNER_RADIUS_METERS = 8.0;
-    private static final double PATH_SAMPLE_METERS = 5.0;
     private static final double WANDER_PERIOD_SLOW = 240.0;
     private static final double WANDER_PERIOD_MID = 90.0;
     private static final double WANDER_PERIOD_FINE = 70.0;
@@ -20,7 +19,6 @@ public final class RouteEngine {
     private static final double WANDER_BLEND_FRACTION = 0.10;
     private static final double WANDER_BLEND_METERS = 15.0;
     private static final int MAX_GEOMETRY_POINTS = 120000;
-    private static final int MAX_OFFSET_POINTS = 120000;
     private final BaseRoute base;
     private final boolean closed;
     private final int deviationAmplitude;
@@ -47,19 +45,75 @@ public final class RouteEngine {
         final double[][] points;
         final double[] cumulative;
         final double length;
+        private double[] cumTurn;
+        private double seamTurn;
+
         BaseRoute(double[][] points) {
+            this(points, cumulative(points));
+        }
+
+        BaseRoute(double[][] points, double[] cumulative) {
             this.points = points;
-            this.cumulative = cumulative(points);
+            this.cumulative = cumulative;
             this.length = cumulative[cumulative.length - 1];
         }
-        Sample sample(double meters) {
-            double distance = Math.max(0, Math.min(length, meters));
+
+        void ensureTurnTable(boolean closed) {
+            if (cumTurn != null) return;
+            int segCount = points.length - 1;
+            double[] bearings = new double[segCount];
+            for (int i = 0; i < segCount; i++) {
+                bearings[i] = bearingDegrees(points[i][0], points[i][1], points[i + 1][0], points[i + 1][1]);
+            }
+            double[] turns = new double[points.length];
+            for (int i = 1; i < segCount; i++) {
+                turns[i] = turns[i - 1] + signedDegrees(bearings[i] - bearings[i - 1]);
+            }
+            if (segCount > 0) turns[segCount] = turns[segCount - 1];
+            seamTurn = (closed && segCount > 0) ? signedDegrees(bearings[0] - bearings[segCount - 1]) : 0.0;
+            cumTurn = turns;
+        }
+
+        /** Finds segment index where cumulative[seg] <= distance <= cumulative[seg + 1] using a monotonic hint. */
+        int segmentAt(double distance, int hint) {
+            int maxSeg = points.length - 2;
+            if (maxSeg <= 0 || distance <= 0) return 0;
+            if (distance >= length) return maxSeg;
+            int seg = hint < 0 ? 0 : Math.min(maxSeg, hint);
+            if (cumulative[seg] <= distance && distance < cumulative[seg + 1]) return seg;
+            if (distance >= cumulative[seg + 1]) {
+                while (seg < maxSeg && cumulative[seg + 1] <= distance) seg++;
+                return seg;
+            }
             int found = Arrays.binarySearch(cumulative, distance);
-            int end = found >= 0 ? Math.min(points.length - 1, found + 1) : -found - 1;
+            seg = found >= 0 ? Math.min(maxSeg, found) : Math.max(0, Math.min(maxSeg, -found - 2));
+            while (seg < maxSeg && cumulative[seg + 1] <= distance) seg++;
+            return seg;
+        }
+
+        double turnDegrees(int seg1, int seg2, boolean wrapped) {
+            if (!wrapped) return cumTurn[seg2] - cumTurn[seg1];
+            int lastSeg = points.length - 2;
+            return (cumTurn[lastSeg] - cumTurn[seg1]) + seamTurn + cumTurn[seg2];
+        }
+
+        Sample sample(double meters) {
+            return sample(meters, -1);
+        }
+
+        Sample sample(double meters, int segHint) {
+            double distance = Math.max(0, Math.min(length, meters));
+            int end;
+            if (segHint >= 0) {
+                end = segmentAt(distance, segHint) + 1;
+            } else {
+                int found = Arrays.binarySearch(cumulative, distance);
+                end = found >= 0 ? Math.min(points.length - 1, found + 1) : -found - 1;
+            }
             end = Math.max(1, Math.min(points.length - 1, end));
             double[] a = points[end - 1], b = points[end];
             double segment = cumulative[end] - cumulative[end - 1];
-            double fraction = Math.max(0, Math.min(1, (distance - cumulative[end - 1]) / segment));
+            double fraction = segment <= 0 ? 0 : Math.max(0, Math.min(1, (distance - cumulative[end - 1]) / segment));
             if (fraction <= 0) return new Sample(a[0], a[1], bearingDegrees(a[0], a[1], b[0], b[1]));
             if (fraction >= 1) return new Sample(b[0], b[1], bearingDegrees(a[0], a[1], b[0], b[1]));
             double[] p = interpolate(a, b, fraction);
@@ -105,13 +159,14 @@ public final class RouteEngine {
         double[] first = list.get(0), last = list.get(list.size() - 1);
         if (closed && distanceMeters(first[0], first[1], last[0], last[1]) > 0.0001) list.add(first.clone());
         double[][] original = list.toArray(new double[0][]);
-        double inputLength = cumulative(original)[original.length - 1];
+        double[] originalCumulative = cumulative(original);
+        double inputLength = originalCumulative[original.length - 1];
         if (!Double.isFinite(inputLength) || inputLength <= 0 || inputLength > 200000) throw new IllegalArgumentException("单圈路线应小于或等于 200 公里");
         if (effective) {
-            base = new BaseRoute(original);
-            points = original;
-            cumulative = cumulative(points);
-            length = cumulative[cumulative.length - 1];
+            base = new BaseRoute(original, originalCumulative);
+            points = base.points;
+            cumulative = base.cumulative;
+            length = base.length;
         } else {
             double[][] smoothed = smoothPath(roundCorners(original, closed), closed);
             base = new BaseRoute(smoothed);
@@ -144,14 +199,35 @@ public final class RouteEngine {
         // Sample as densely as a receiver does (~0.5 m between updates), otherwise the
         // chord sum hides the short-wavelength part of the deviation.
         int steps = Math.max(32, Math.min(20000, (int) Math.ceil(length / 0.5)));
+        double[] values = lateralProfile(0L);
+        int count = values.length - 1;
+        double ds = length / count;
         double measured = 0;
-        double[] previous = null;
+        double prevLat = Double.NaN, prevLon = Double.NaN;
+        int centerHint = 0, backHint = 0, aheadHint = 0;
         for (int i = 0; i <= steps; i++) {
             double along = length * i / steps;
-            Sample sample = sampleDeviated(along, 0);
-            double[] current = new double[]{sample.latitude, sample.longitude};
-            if (previous != null) measured += distanceMeters(previous[0], previous[1], current[0], current[1]);
-            previous = current;
+            centerHint = base.segmentAt(along, centerHint);
+            Sample center = base.sample(along, centerHint);
+            double position = Math.min(count - 1e-9, along / ds);
+            int idx = (int) Math.floor(position);
+            double lateral = values[idx] + (values[idx + 1] - values[idx]) * (position - idx);
+            double lat = center.latitude, lon = center.longitude;
+            if (Math.abs(lateral) >= 1e-9) {
+                double backDist = probeAlong(length, along - TANGENT_PROBE_METERS, closed);
+                double aheadDist = probeAlong(length, along + TANGENT_PROBE_METERS, closed);
+                backHint = base.segmentAt(backDist, backHint);
+                aheadHint = base.segmentAt(aheadDist, aheadHint);
+                Sample tangentBack = base.sample(backDist, backHint);
+                Sample tangentAhead = base.sample(aheadDist, aheadHint);
+                double tangent = bearingDegrees(tangentBack.latitude, tangentBack.longitude, tangentAhead.latitude, tangentAhead.longitude);
+                double[] moved = offsetCoordinate(lat, lon, tangent - 90.0, lateral);
+                lat = moved[0];
+                lon = moved[1];
+            }
+            if (!Double.isNaN(prevLat)) measured += distanceMeters(prevLat, prevLon, lat, lon);
+            prevLat = lat;
+            prevLon = lon;
         }
         double factor = measured > 0 ? measured / length : 1.0;
         if (!Double.isFinite(factor) || factor < 1.0 || factor > 1.6) factor = 1.0;
@@ -171,18 +247,7 @@ public final class RouteEngine {
 
     public Sample sample(double meters) {
         if (!Double.isFinite(meters)) throw new IllegalArgumentException("路线距离必须为有限数值");
-        double distance = Math.max(0, Math.min(length, meters));
-        int found = Arrays.binarySearch(cumulative, distance);
-        int end = found >= 0 ? Math.min(points.length - 1, found + 1) : -found - 1;
-        end = Math.max(1, Math.min(points.length - 1, end));
-        double[] a = points[end - 1], b = points[end];
-        double segment = cumulative[end] - cumulative[end - 1];
-        double fraction = Math.max(0, Math.min(1, (distance - cumulative[end - 1]) / segment));
-        double bearing = bearingDegrees(a[0], a[1], b[0], b[1]);
-        if (fraction <= 0) return new Sample(a[0], a[1], bearing);
-        if (fraction >= 1) return new Sample(b[0], b[1], bearing);
-        double[] p = interpolate(a, b, fraction);
-        return new Sample(p[0], p[1], bearingDegrees(p[0], p[1], b[0], b[1]));
+        return base.sample(meters);
     }
 
     /** Weighted neighbour average; removes the per-waypoint corners before sampling. */
@@ -195,6 +260,7 @@ public final class RouteEngine {
         for (int i = 0; i < n; i++) current[i] = path[i].clone();
         for (int pass = 0; pass < 2; pass++) {
             double[][] next = new double[n][2];
+            double spacing = loops ? Math.max(distanceMeters(current[0][0], current[0][1], current[1][0], current[1][1]), 1e-6) : 0.0;
             for (int i = 0; i < n; i++) {
                 if (!loops && (i == 0 || i == n - 1)) { next[i] = current[i].clone(); continue; }
                 int before = loops ? ((i - 1) % n + n) % n : Math.max(0, i - 1);
@@ -204,13 +270,14 @@ public final class RouteEngine {
                     0.25 * current[before][1] + 0.5 * current[i][1] + 0.25 * current[after][1]};
                 double shift = distanceMeters(current[i][0], current[i][1], target[0], target[1]);
                 if (shift <= 1e-9) { next[i] = target; continue; }
-                double weight = 1.0;
-                if (loops) {
-                    double spacing = distanceMeters(current[0][0], current[0][1], current[1][0], current[1][1]);
-                    weight = Math.min(1.0, Math.min(i, n - i) * Math.max(spacing, 1e-6) / 3.0);
-                }
+                double weight = loops ? Math.min(1.0, Math.min(i, n - i) * spacing / 3.0) : 1.0;
                 double move = Math.min(0.3, shift) * weight;
-                next[i] = move <= 1e-9 ? current[i].clone() : interpolate(current[i], target, move / shift);
+                if (move <= 1e-9) { next[i] = current[i].clone(); continue; }
+                double ratio = move / shift;
+                double dLng = target[1] - current[i][1];
+                next[i] = (dLng > -180.0 && dLng < 180.0)
+                    ? new double[]{current[i][0] + (target[0] - current[i][0]) * ratio, current[i][1] + dLng * ratio}
+                    : interpolate(current[i], target, ratio);
             }
             current = next;
         }
@@ -221,34 +288,6 @@ public final class RouteEngine {
         for (int i = 0; i < n; i++) out[i] = new double[]{current[i][0] + deltaLat, current[i][1] + deltaLng};
         out[n] = out[0].clone();
         return out;
-    }
-
-    /** Uniform arc-length resampling so simulation steps are evenly spaced. */
-    private static double[][] resamplePath(double[][] path, boolean closed, double stepMeters) {
-        if (path.length < 2) return path;
-        List<double[]> out = new ArrayList<double[]>();
-        out.add(path[0].clone());
-        double carry = 0;
-        for (int i = 0; i + 1 < path.length; i++) {
-            double[] a = path[i], b = path[i + 1];
-            double segment = distanceMeters(a[0], a[1], b[0], b[1]);
-            if (!(segment > 1e-6)) continue;
-            double travelled = carry;
-            while (travelled + stepMeters <= segment) {
-                if (out.size() >= MAX_GEOMETRY_POINTS) throw new IllegalArgumentException("平滑后的路线点过多");
-                travelled += stepMeters;
-                out.add(interpolate(a, b, travelled / segment));
-            }
-            carry = Math.max(0, travelled - segment);
-        }
-        double[] last = path[path.length - 1];
-        double[] tail = out.get(out.size() - 1);
-        if (distanceMeters(tail[0], tail[1], last[0], last[1]) > 1e-6) out.add(last.clone());
-        if (closed && out.size() > 2) {
-            while (out.size() > 3 && distanceMeters(out.get(out.size() - 1)[0], out.get(out.size() - 1)[1], path[0][0], path[0][1]) < stepMeters * 0.5) out.remove(out.size() - 1);
-            out.set(out.size() - 1, path[0].clone());
-        }
-        return out.toArray(new double[0][]);
     }
 
     private static double[][] roundCorners(double[][] source, boolean closed) {
@@ -441,22 +480,18 @@ public final class RouteEngine {
 
     /**
      * Racing-line pull toward the inside of the local turn, in units of the configured
-     * amplitude. Positive lateral offset means left of travel, so a right turn (positive
-     * signed turn rate) yields a negative ratio (right/inside side). Turns sharper than
-     * 90 degrees within the probe window — 180-degree out-and-back turnarounds — fade
+     * amplitude, derived from the precomputed unwrapped heading table in O(1).
+     * Positive lateral offset means left of travel, so a right turn (positive signed
+     * turn rate) yields a negative ratio (right/inside side). Turns sharper than 90
+     * degrees within the probe window — 180-degree out-and-back turnarounds — fade
      * the pull to zero so the apex keeps its geometric meaning.
      */
-    private static double cornerRatioAt(BaseRoute base, double along, boolean closed, Sample center) {
-        Sample previous = base.sample(probeAlong(base.length, along - CORNER_PROBE_METERS, closed));
-        Sample next = base.sample(probeAlong(base.length, along + CORNER_PROBE_METERS, closed));
-        double incoming = distanceMeters(previous.latitude, previous.longitude, center.latitude, center.longitude);
-        double outgoing = distanceMeters(center.latitude, center.longitude, next.latitude, next.longitude);
-        if (incoming < 1e-6 || outgoing < 1e-6) return 0.0;
-        double inBearing = bearingDegrees(previous.latitude, previous.longitude, center.latitude, center.longitude);
-        double outBearing = bearingDegrees(center.latitude, center.longitude, next.latitude, next.longitude);
-        double turnRate = signedDegrees(outBearing - inBearing) / (2.0 * CORNER_PROBE_METERS);
-        double ratio = clamp(-turnRate * CORNER_GAIN, -CORNER_RATIO_MAX, CORNER_RATIO_MAX);
-        double magnitude = Math.abs(signedDegrees(outBearing - inBearing));
+    private static double cornerRatioFromTurn(double turnDegrees, double windowMeters) {
+        if (windowMeters < 1e-6) return 0.0;
+        double turnRate = turnDegrees / windowMeters;
+        double raw = -turnRate * CORNER_GAIN;
+        double ratio = CORNER_RATIO_MAX * Math.tanh(raw / CORNER_RATIO_MAX);
+        double magnitude = Math.abs(turnDegrees);
         double softening = magnitude <= 90.0 ? 1.0 : magnitude >= 150.0 ? 0.0 : (150.0 - magnitude) / 60.0;
         return ratio * softening;
     }
@@ -485,7 +520,31 @@ public final class RouteEngine {
      * behavior geometrically consistent while the overall line still drifts.
      */
     private static final double MAX_LATERAL_SLOPE = 0.15;
+    private static final int SMOOTH_PASSES = 64;
     private final java.util.Map<Long, double[]> lateralProfiles = new java.util.HashMap<Long, double[]>();
+
+    private double rawLateralSample(double along, double corner, double cap, double jitter, double envelope,
+                                    double pSlowCur, double pMidCur, double pFineCur,
+                                    double pSlowPrev, double pMidPrev, double pFinePrev, boolean useBlend) {
+        double x = length <= 0 ? 0 : Math.max(0, Math.min(1, along / length));
+        double phaseSlow, phaseMid, phaseFine;
+        if (!useBlend || x >= wanderBlend) {
+            phaseSlow = pSlowCur;
+            phaseMid = pMidCur;
+            phaseFine = pFineCur;
+        } else {
+            double t = x / wanderBlend, smooth = t * t * (3.0 - 2.0 * t);
+            phaseSlow = pSlowPrev * (1.0 - smooth) + pSlowCur * smooth;
+            phaseMid = pMidPrev * (1.0 - smooth) + pMidCur * smooth;
+            phaseFine = pFinePrev * (1.0 - smooth) + pFineCur * smooth;
+        }
+        double twoPiX = 2.0 * Math.PI * x;
+        double wave = (0.50 * Math.sin(twoPiX * slowCycles + phaseSlow)
+            + 0.35 * Math.sin(twoPiX * midCycles + phaseMid)
+            + 0.15 * Math.sin(twoPiX * fineCycles + phaseFine)) * envelope;
+        double raw = deviationAmplitude * wave + deviationAmplitude * corner + JITTER_RATIO * deviationAmplitude * jitter;
+        return Math.max(-cap, Math.min(cap, raw));
+    }
 
     /**
      * Band-limited lateral offset for one lap: the raw terms can swing sideways faster
@@ -496,56 +555,125 @@ public final class RouteEngine {
     private double[] lateralProfile(long lapIndex) {
         double[] cached = lateralProfiles.get(lapIndex);
         if (cached != null) return cached;
+        base.ensureTurnTable(closed);
         int count = Math.max(16, (int) Math.round(length / 0.5));
         double ds = length / count;
-        double[] values = new double[count + 1];
         int seedCurrent = seed ^ mixLap(lapIndex), seedPrevious = seed ^ mixLap(Math.max(0L, lapIndex - 1L));
+        int seedJitter = seed ^ 0x68BC21EB;
+        double pSlowCur = latticeNoise(11, seedCurrent) * Math.PI;
+        double pMidCur = latticeNoise(23, seedCurrent) * Math.PI;
+        double pFineCur = latticeNoise(37, seedCurrent) * Math.PI;
+        double pSlowPrev = latticeNoise(11, seedPrevious) * Math.PI;
+        double pMidPrev = latticeNoise(23, seedPrevious) * Math.PI;
+        double pFinePrev = latticeNoise(37, seedPrevious) * Math.PI;
+        boolean blendLap = closed && lapIndex > 0L;
+        int pad = blendLap ? Math.min(SMOOTH_PASSES, count) : 0;
+        double[] values = new double[count + 1 + 2 * pad];
+        double cornerProbe = closed ? Math.min(CORNER_PROBE_METERS, length * 0.49) : CORNER_PROBE_METERS;
+        double curvProbe = closed ? Math.min(2.0, length * 0.49) : 2.0;
+        int cBackHint = 0, cAheadHint = 0, kBackHint = 0, kAheadHint = 0;
+        double worst = 0;
         for (int i = 0; i <= count; i++) {
             double along = ds * i;
             double x = length <= 0 ? 0 : Math.max(0, Math.min(1, along / length));
             double envelope = closed ? 1.0 : Math.sin(Math.PI * x) * Math.sin(Math.PI * x);
-            double phaseSlow, phaseMid, phaseFine;
-            if (lapIndex == 0L || !closed || x >= wanderBlend) {
-                phaseSlow = latticeNoise(11, seedCurrent) * Math.PI;
-                phaseMid = latticeNoise(23, seedCurrent) * Math.PI;
-                phaseFine = latticeNoise(37, seedCurrent) * Math.PI;
-            } else {
-                double t = x / wanderBlend, smooth = t * t * (3.0 - 2.0 * t);
-                phaseSlow = (latticeNoise(11, seedPrevious) * (1 - smooth) + latticeNoise(11, seedCurrent) * smooth) * Math.PI;
-                phaseMid = (latticeNoise(23, seedPrevious) * (1 - smooth) + latticeNoise(23, seedCurrent) * smooth) * Math.PI;
-                phaseFine = (latticeNoise(37, seedPrevious) * (1 - smooth) + latticeNoise(37, seedCurrent) * smooth) * Math.PI;
-            }
-            double wave = (0.50 * Math.sin(2.0 * Math.PI * slowCycles * x + phaseSlow)
-                + 0.35 * Math.sin(2.0 * Math.PI * midCycles * x + phaseMid)
-                + 0.15 * Math.sin(2.0 * Math.PI * fineCycles * x + phaseFine)) * envelope;
-            double corner = cornerRatioAt(base, along, closed, base.sample(along));
-            double jitter = jitterAt(x, jitterLattices, seed ^ 0x68BC21EB, envelope);
-            Sample behind = base.sample(probeAlong(length, along - 2.0, closed));
-            Sample centre = base.sample(along);
-            Sample ahead = base.sample(probeAlong(length, along + 2.0, closed));
-            double turnRadians = Math.abs(signedDegrees(
-                bearingDegrees(centre.latitude, centre.longitude, ahead.latitude, ahead.longitude)
-                - bearingDegrees(behind.latitude, behind.longitude, centre.latitude, centre.longitude))) * Math.PI / 180.0 / 2.0;
+            double cBack = probeAlong(length, along - cornerProbe, closed);
+            double cAhead = probeAlong(length, along + cornerProbe, closed);
+            cBackHint = base.segmentAt(cBack, cBackHint);
+            cAheadHint = base.segmentAt(cAhead, cAheadHint);
+            boolean cWrapped = closed && (along - cornerProbe < 0.0 || along + cornerProbe >= length);
+            double cSpan = closed ? 2.0 * cornerProbe : Math.max(1e-6, cAhead - cBack);
+            double corner = cornerRatioFromTurn(base.turnDegrees(cBackHint, cAheadHint, cWrapped), cSpan);
+
+            double kBack = probeAlong(length, along - curvProbe, closed);
+            double kAhead = probeAlong(length, along + curvProbe, closed);
+            kBackHint = base.segmentAt(kBack, kBackHint);
+            kAheadHint = base.segmentAt(kAhead, kAheadHint);
+            boolean kWrapped = closed && (along - curvProbe < 0.0 || along + curvProbe >= length);
+            double kSpan = closed ? 2.0 * curvProbe : Math.max(1e-6, kAhead - kBack);
+            double turnRadians = Math.abs(base.turnDegrees(kBackHint, kAheadHint, kWrapped)) * (Math.PI / 180.0) / kSpan;
             double cap = turnRadians > 1e-4 ? Math.min(deviationAmplitude, 0.35 / turnRadians) : deviationAmplitude;
-            double raw = deviationAmplitude * wave + deviationAmplitude * corner + JITTER_RATIO * deviationAmplitude * jitter;
-            values[i] = Math.max(-cap, Math.min(cap, raw));
+            double jitter = jitterAt(x, jitterLattices, seedJitter, envelope);
+            double val = rawLateralSample(along, corner, cap, jitter, envelope,
+                pSlowCur, pMidCur, pFineCur, pSlowPrev, pMidPrev, pFinePrev, blendLap);
+            values[pad + i] = val;
+            if (i > 0) worst = Math.max(worst, Math.abs(val - values[pad + i - 1]));
+        }
+        if (blendLap) {
+            // Populate ghost margins around the seam so multi-lap smoothing preserves both
+            // C0 continuity and C1 slope continuity from lap k-1 into lap k and lap k into k+1.
+            for (int g = 1; g <= pad; g++) {
+                int leftIdx = count - g;
+                double leftAlong = ds * leftIdx;
+                double leftX = leftAlong / length;
+                double cBack = probeAlong(length, leftAlong - cornerProbe, true);
+                double cAhead = probeAlong(length, leftAlong + cornerProbe, true);
+                boolean cWrapped = leftAlong - cornerProbe < 0.0 || leftAlong + cornerProbe >= length;
+                double corner = cornerRatioFromTurn(base.turnDegrees(base.segmentAt(cBack, -1), base.segmentAt(cAhead, -1), cWrapped), 2.0 * cornerProbe);
+                double kBack = probeAlong(length, leftAlong - curvProbe, true);
+                double kAhead = probeAlong(length, leftAlong + curvProbe, true);
+                boolean kWrapped = leftAlong - curvProbe < 0.0 || leftAlong + curvProbe >= length;
+                double turnRad = Math.abs(base.turnDegrees(base.segmentAt(kBack, -1), base.segmentAt(kAhead, -1), kWrapped)) * (Math.PI / 180.0) / (2.0 * curvProbe);
+                double cap = turnRad > 1e-4 ? Math.min(deviationAmplitude, 0.35 / turnRad) : deviationAmplitude;
+                double jitter = jitterAt(leftX, jitterLattices, seedJitter, 1.0);
+                values[pad - g] = rawLateralSample(leftAlong, corner, cap, jitter, 1.0,
+                    pSlowPrev, pMidPrev, pFinePrev, pSlowPrev, pMidPrev, pFinePrev, false);
+
+                int rightIdx = g;
+                double rightAlong = ds * rightIdx;
+                double rightX = rightAlong / length;
+                cBack = probeAlong(length, rightAlong - cornerProbe, true);
+                cAhead = probeAlong(length, rightAlong + cornerProbe, true);
+                cWrapped = rightAlong - cornerProbe < 0.0 || rightAlong + cornerProbe >= length;
+                corner = cornerRatioFromTurn(base.turnDegrees(base.segmentAt(cBack, -1), base.segmentAt(cAhead, -1), cWrapped), 2.0 * cornerProbe);
+                kBack = probeAlong(length, rightAlong - curvProbe, true);
+                kAhead = probeAlong(length, rightAlong + curvProbe, true);
+                kWrapped = rightAlong - curvProbe < 0.0 || rightAlong + curvProbe >= length;
+                turnRad = Math.abs(base.turnDegrees(base.segmentAt(kBack, -1), base.segmentAt(kAhead, -1), kWrapped)) * (Math.PI / 180.0) / (2.0 * curvProbe);
+                cap = turnRad > 1e-4 ? Math.min(deviationAmplitude, 0.35 / turnRad) : deviationAmplitude;
+                jitter = jitterAt(rightX, jitterLattices, seedJitter, 1.0);
+                values[pad + count + g] = rawLateralSample(rightAlong, corner, cap, jitter, 1.0,
+                    pSlowCur, pMidCur, pFineCur, pSlowCur, pMidCur, pFineCur, false);
+            }
+            worst = Math.max(worst, Math.abs(values[pad] - values[pad - 1]));
+            worst = Math.max(worst, Math.abs(values[pad + count + 1] - values[pad + count]));
         }
         double limit = MAX_LATERAL_SLOPE * ds;
-        for (int pass = 0; pass < 64; pass++) {
-            double worst = 0;
-            for (int i = 1; i <= count; i++) worst = Math.max(worst, Math.abs(values[i] - values[i - 1]));
-            if (worst <= limit) break;
-            double[] smoothed = new double[count + 1];
-            for (int i = 0; i <= count; i++) {
-                if (!closed && (i == 0 || i == count)) { smoothed[i] = values[i]; continue; }
-                double before = values[i == 0 ? count - 1 : i - 1];
-                double after = values[i == count ? 1 : i + 1];
-                smoothed[i] = 0.25 * before + 0.5 * values[i] + 0.25 * after;
+        if (worst > limit) {
+            int totalLen = values.length;
+            double[] scratch = new double[totalLen];
+            for (int pass = 0; pass < SMOOTH_PASSES; pass++) {
+                double nextWorst = 0;
+                if (closed && !blendLap) {
+                    for (int i = 0; i < count; i++) {
+                        double before = values[i == 0 ? count - 1 : i - 1];
+                        double after = values[i + 1];
+                        double s = 0.25 * before + 0.5 * values[i] + 0.25 * after;
+                        scratch[i] = s;
+                        if (i > 0) nextWorst = Math.max(nextWorst, Math.abs(s - scratch[i - 1]));
+                    }
+                    scratch[count] = scratch[0];
+                    nextWorst = Math.max(nextWorst, Math.abs(scratch[count] - scratch[count - 1]));
+                } else {
+                    scratch[0] = values[0];
+                    scratch[totalLen - 1] = values[totalLen - 1];
+                    for (int i = 1; i < totalLen - 1; i++) {
+                        double s = 0.25 * values[i - 1] + 0.5 * values[i] + 0.25 * values[i + 1];
+                        scratch[i] = s;
+                        if (i >= pad && i <= pad + count) {
+                            nextWorst = Math.max(nextWorst, Math.abs(s - scratch[i - 1]));
+                        }
+                    }
+                    if (pad == 0) nextWorst = Math.max(nextWorst, Math.abs(scratch[count] - scratch[count - 1]));
+                }
+                double[] swap = values;
+                values = scratch;
+                scratch = swap;
+                if (nextWorst <= limit) break;
             }
-            if (closed) smoothed[count] = smoothed[0];
-            values = smoothed;
         }
-        lateralProfiles.put(lapIndex, values);
+        double[] result = pad == 0 ? values : Arrays.copyOfRange(values, pad, pad + count + 1);
+        lateralProfiles.put(lapIndex, result);
         // Keep only the neighboring lap profiles. At the accepted 200 km route
         // limit a profile has ~400k doubles, so an unbounded per-lap cache could
         // retain hundreds of megabytes over a 100-lap session.
@@ -554,16 +682,14 @@ public final class RouteEngine {
             long cachedLap = keys.next().longValue();
             if (cachedLap < lapIndex - 1L || cachedLap > lapIndex + 1L) keys.remove();
         }
-        return values;
+        return result;
     }
 
     private double lateralAt(double meters, long lapIndex) {
         double[] values = lateralProfile(lapIndex);
         int count = values.length - 1;
         double ds = length / count;
-        double along = meters;
-        if (closed) { along = along % length; if (along < 0) along += length; }
-        along = Math.max(0, Math.min(length, along));
+        double along = Math.max(0.0, Math.min(length, meters));
         double position = Math.min(count - 1e-9, along / ds);
         int index = (int) Math.floor(position);
         double fraction = position - index;

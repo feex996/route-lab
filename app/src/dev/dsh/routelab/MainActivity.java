@@ -35,6 +35,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -46,8 +47,9 @@ public final class MainActivity extends Activity {
     private WebView web;
     private SharedPreferences prefs;
     private volatile String localError = "", localNotice = "";
+    private String appVersion = "1.0.25";
     private String pendingAction = "", pendingPlan = "", pendingFixed = "", pendingExport = "";
-    private JSONObject pendingEvent;
+    private final ArrayDeque<JSONObject> pendingEvents = new ArrayDeque<JSONObject>();
     private boolean pageReady, permissionPending;
     private LocationManager locations;
     private LocationListener locationListener;
@@ -66,8 +68,13 @@ public final class MainActivity extends Activity {
     private final ProbeDiagnostics probeDiagnostics = new ProbeDiagnostics();
     private MapResources mapResources;
 
+    @SuppressWarnings("deprecation")
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        try {
+            String versionName = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (versionName != null && versionName.trim().length() > 0) appVersion = versionName;
+        } catch (Exception ignored) { }
         prefs = getSharedPreferences("route_lab", MODE_PRIVATE);
         locations = (LocationManager) getSystemService(LOCATION_SERVICE);
         MockLocationService.recoverStaleProviders(this);
@@ -111,10 +118,8 @@ public final class MainActivity extends Activity {
             }
             @Override public void onPageFinished(WebView view, String url) {
                 pageReady = true;
-                if (pendingEvent != null) {
-                    JSONObject event = pendingEvent;
-                    pendingEvent = null;
-                    sendEvent(event);
+                while (!pendingEvents.isEmpty()) {
+                    sendEvent(pendingEvents.removeFirst());
                 }
                 if (realLocation == null && !MockLocationService.isRunning()
                         && checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
@@ -129,24 +134,26 @@ public final class MainActivity extends Activity {
     }
 
     public final class Bridge {
-        @JavascriptInterface public String getState() {
+        private String buildState(boolean includeSaved) {
             JSONObject out = MockLocationService.snapshot();
             observeProbeOutput(out);
             try {
-                out.put("version", "1.0.8");
+                out.put("version", appVersion);
                 if (!out.has("waiting")) out.put("waiting", false);
                 if (!out.has("countdownSeconds")) out.put("countdownSeconds", 0);
                 out.put("probeActive", probeActive).put("probeCount", probeCount);
                 JSONObject lastProbe = probeLocation;
                 out.put("probeLocation", lastProbe == null ? JSONObject.NULL : probeSnapshot(lastProbe, out));
-                String fixed = prefs.getString("fixed_position", "");
-                out.put("savedFixedPosition", fixed.length() == 0 ? JSONObject.NULL : new JSONObject(fixed));
                 out.put("locating", locating);
                 out.put("realLocation", realLocation == null ? JSONObject.NULL : realLocation);
                 out.put("mockAllowed", MockLocationService.mockAllowed(MainActivity.this));
                 out.put("fineLocationGranted", checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED);
-                String saved = prefs.getString("saved_plan", "");
-                out.put("savedPlan", saved.length() == 0 ? JSONObject.NULL : new JSONObject(saved));
+                if (includeSaved) {
+                    String fixed = prefs.getString("fixed_position", "");
+                    out.put("savedFixedPosition", fixed.length() == 0 ? JSONObject.NULL : new JSONObject(fixed));
+                    String saved = prefs.getString("saved_plan", "");
+                    out.put("savedPlan", saved.length() == 0 ? JSONObject.NULL : new JSONObject(saved));
+                }
                 String serviceError = out.optString("error", "");
                 if (localError.length() > 0 && !serviceError.contains(localError)) {
                     out.put("error", serviceError.length() == 0 ? localError : serviceError + "；" + localError);
@@ -154,6 +161,13 @@ public final class MainActivity extends Activity {
                 if (localNotice.length() > 0 && out.optString("error", "").length() == 0) out.put("notice", localNotice);
             } catch (JSONException ignored) { }
             return out.toString();
+        }
+        @JavascriptInterface public String getState() {
+            return buildState(true);
+        }
+        /** Lightweight polling snapshot omitting savedPlan/savedFixedPosition to avoid reparsing large routes every second. */
+        @JavascriptInterface public String getRuntimeState() {
+            return buildState(false);
         }
         @JavascriptInterface public String savePlan(String text) {
             if (MockLocationService.isRunning() && !MockLocationService.isFixedRunning()) return "运行中请先停止再修改路线";
@@ -260,7 +274,8 @@ public final class MainActivity extends Activity {
                     if (xml.toString().getBytes(StandardCharsets.UTF_8).length > 2 * 1024 * 1024) throw new IllegalArgumentException("导出的 GPX 文件超过 2 MB");
                     pendingExport = xml.toString();
                     Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/gpx+xml").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "route-lab.gpx");
-                    startActivityForResult(save, EXPORT_GPX);
+                    try { startActivityForResult(save, EXPORT_GPX); }
+                    catch (ActivityNotFoundException e) { pendingExport = ""; setError("系统文件选择器不可用，无法保存 GPX 文件"); }
                 } catch (Exception e) { setError(message(e)); }
             });
         }
@@ -457,12 +472,12 @@ public final class MainActivity extends Activity {
             @Override public void onProviderDisabled(String provider) { }
         };
         boolean subscribed = false;
-        for (String provider : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
+        for (String provider : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, "fused"}) {
             try {
                 locations.requestLocationUpdates(provider, 0, 0, probeListener, Looper.getMainLooper());
                 subscribed = true;
             } catch (IllegalArgumentException ignored) {
-                // A device may omit the network provider; keep any provider that did subscribe.
+                // A device may omit network/fused provider; keep any provider that did subscribe.
             } catch (SecurityException e) {
                 stopLocationProbeInternal("定位回读权限不可用，请检查精确位置权限", true);
                 return;
@@ -610,7 +625,7 @@ public final class MainActivity extends Activity {
                     || !"effective".equals(parser.getAttributeValue(null, "kind")) || !"1".equals(parser.getAttributeValue(null, "version"))
                     || (!"true".equals(closed) && !"false".equals(closed))
                     || (sampled != null && !"true".equals(sampled) && !"false".equals(sampled))) throw new IllegalArgumentException("不支持或无效的 RouteLab 路线标记");
-                int offset = gpxInteger(parser.getAttributeValue(null, "source-offset-meters"), 5);
+                int offset = gpxInteger(parser.getAttributeValue(null, "source-offset-meters"), 10);
                 geometry = new JSONObject().put("kind", "effective").put("version", 1).put("closed", "true".equals(closed))
                     .put("sourceOffsetMeters", offset).put("sampled", "true".equals(sampled));
                 String sourceCount = parser.getAttributeValue(null, "source-point-count");
@@ -658,8 +673,13 @@ public final class MainActivity extends Activity {
     private void sendEvent(JSONObject event) {
         main.post(() -> {
             if (isFinishing() || isDestroyed() || web == null) return;
-            if (!pageReady) { pendingEvent = event; return; }
-            web.evaluateJavascript("window.onNativeEvent && window.onNativeEvent(" + event.toString() + ")", null);
+            if (!pageReady) {
+                if (pendingEvents.size() >= 16) pendingEvents.removeFirst();
+                pendingEvents.addLast(event);
+                return;
+            }
+            String payload = event.toString().replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+            web.evaluateJavascript("window.onNativeEvent && window.onNativeEvent(" + payload + ")", null);
         });
     }
     private static String message(Throwable error) {

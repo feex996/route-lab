@@ -759,10 +759,13 @@ const dragPointIndex = sampledIndices[2];
 const dragged = currentWaypoints()[2];
 const draggedOriginal = dragged.p.slice();
 const pathBeforeDrag = edit.polylinePaths.at(-1).map(p => p.slice());
+const casingBeforeDrag = edit.polylinePaths.at(-2).map(p => p.slice());
 dragged.events.dragstart();
 dragged.p = [draggedOriginal[0] + 0.0002, draggedOriginal[1]];
 dragged.events.drag();
 check(JSON.stringify(edit.polylinePaths.at(-1)) !== JSON.stringify(pathBeforeDrag), 'dragging a waypoint live-updates the drawn path');
+check(JSON.stringify(edit.polylinePaths.at(-2)) !== JSON.stringify(casingBeforeDrag)
+  && JSON.stringify(edit.polylinePaths.at(-2)) === JSON.stringify(edit.polylinePaths.at(-1)), 'dragging a waypoint live-updates the white casing under the route line');
 dragged.events.dragend(); edit.flush();
 check(JSON.parse(edit.memory.get('route-lab-plan')).points[dragPointIndex][0] === draggedOriginal[0] + 0.0002, 'dragend commits the dragged waypoint');
 edit.click('undo'); edit.flush();
@@ -1041,5 +1044,63 @@ async function gpxRoundtripTests() {
   check(!longImported.byId('start').disabled && JSON.parse(longImported.memory.get('route-lab-plan')).geometryMode === 'effective', 'capped long GPX reimports as effective and is runnable');
   const thinnedImported = longImported.polylinePaths.at(-1);
   check(JSON.stringify(thinnedImported[0]) === JSON.stringify(thinnedImported.at(-1)), 'GPX point limiting retains the exact closed seam of the loop');
+
+  // Offset 6-10 m effective GPX export/import roundtrip & saved-plan restore.
+  for (const highOffset of [6, 8, 10]) {
+    const highOrigin = harness(false, { savedPlan: { ...settings, routeOffsetMeters: highOffset } });
+    highOrigin.click('export');
+    const highXml = await highOrigin.blobs.at(-1).text();
+    check(highXml.includes('source-offset-meters="' + highOffset + '"'), 'GPX exports high offset metadata: ' + highOffset);
+    const highImported = harness();
+    await highImported.importFile(highXml); highImported.flush();
+    const highSaved = JSON.parse(highImported.memory.get('route-lab-plan'));
+    check(highSaved.geometryMode === 'effective' && highSaved.sourceOffsetMeters === highOffset && highSaved.routeOffsetMeters === highOffset,
+      'GPX import accepts 6-10 m sourceOffsetMeters: ' + highOffset);
+    const highRestored = harness(false, { savedPlan: highSaved });
+    check(highRestored.byId('route-offset').value === String(highOffset) && !highRestored.byId('start').disabled,
+      'saved effective plan with 6-10 m sourceOffsetMeters restores cleanly: ' + highOffset);
+  }
+
+  // Browser GPX export preserves distant collinear 180-degree reversal tip (parity with GpxSampler).
+  const reversalControls = [[0, 0], [0, 0.7], [0, 0]];
+  for (let i = 3; i < 5000; i++) reversalControls.push([0, (i - 2) * 0.000001]);
+  const revBrowser = harness(false, { savedPlan: { ...settings, closed: true, routeOffsetMeters: 0, points: reversalControls } });
+  revBrowser.click('export');
+  const revXml = await revBrowser.blobs.at(-1).text();
+  const revCoords = [...revXml.matchAll(/<trkpt lat="([^"]+)" lon="([^"]+)"/g)].map(m => [Number(m[1]), Number(m[2])]);
+  check(revCoords.length === 5000, 'browser reversal GPX caps at 5000 points');
+  const minTipDelta = revCoords.reduce((best, p) => Math.min(best, Math.hypot(p[0], p[1] - 0.7)), Infinity);
+  check(minTipDelta < 1e-5, 'browser GPX export retains distant collinear reversal tip: ' + minTipDelta);
+
+  // Undo preserves effective geometry after move-route / align-start, and failed coordinate apply does not pollute history.
+  const effUndo = harness(false, { savedPlan: { ...settings, closed: true, geometryMode: 'effective', sourceOffsetMeters: 8, routeOffsetMeters: 8, points: [[0, 0], [0, 0.001], [0, 0.002], [0, 0]] } });
+  effUndo.click('align-start'); effUndo.pick(5, 6); effUndo.flush();
+  effUndo.click('undo'); effUndo.flush();
+  const undoneEff = JSON.parse(effUndo.memory.get('route-lab-plan'));
+  check(undoneEff.geometryMode === 'effective' && undoneEff.sourceOffsetMeters === 8 && undoneEff.points[0][0] === 0, 'undo after align-start restores effective geometry and offset');
+  const badCoordUndo = harness(); badCoordUndo.click('sample'); badCoordUndo.flush();
+  const undoBeforeBad = badCoordUndo.byId('undo').disabled;
+  badCoordUndo.click('coordinates');
+  badCoordUndo.byId('coordinate-input').value = '0,0\n0,0.000001';
+  badCoordUndo.click('apply-coordinates');
+  check(badCoordUndo.byId('coordinate-error').textContent.length > 0, 'too-short coordinate input rejected');
+  badCoordUndo.click('undo'); badCoordUndo.flush();
+  check(!undoBeforeBad && badCoordUndo.byId('point-count').textContent === '0 个途经点', 'failed coordinate apply did not push a duplicate undo entry');
+
+  // align-start pending state clears on mode switch.
+  const alignReset = harness(); alignReset.click('sample'); alignReset.flush();
+  const origFirstLat = JSON.parse(alignReset.memory.get('route-lab-plan')).points[0][0];
+  alignReset.click('align-start');
+  alignReset.click('mode-fixed'); alignReset.click('mode-route');
+  alignReset.pick(35, 125); alignReset.flush();
+  check(Math.abs(JSON.parse(alignReset.memory.get('route-lab-plan')).points[0][0] - origFirstLat) < 1e-12, 'switching mode cancels pending align-start');
+
+  // Native polling prefers lightweight getRuntimeState() over full getState() when available.
+  const fastPoll = harness(true, { savedPlan: settings });
+  let fullGets = 0, runtimeGets = 0;
+  fastPoll.window.Android.getState = () => { fullGets++; return JSON.stringify(fastPoll.current); };
+  fastPoll.window.Android.getRuntimeState = () => { runtimeGets++; return JSON.stringify(fastPoll.current); };
+  fastPoll.tick(1000); fastPoll.tick(1000);
+  check(fullGets === 0 && runtimeGets === 2, 'native polling uses lightweight getRuntimeState when exposed by Android bridge');
 }
 gpxRoundtripTests().then(() => console.log('PASS: ' + checks + ' UI/bridge assertions (DOM simulation; no device or visual rendering)')).catch(error => { console.error(error); process.exitCode = 1; });

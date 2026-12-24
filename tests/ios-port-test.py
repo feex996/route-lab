@@ -83,6 +83,9 @@ for pattern, label in (
     (r'func timedTrack', 'timed track generator present'),
     (r'"yyyy-MM-dd\'T\'HH:mm:ss\'Z\'"', 'GPX timestamps use whole-second ISO8601 UTC'),
     (r'allowedContentTypes: \[\.gpx, \.xml\]', 'GPX import accepts generic XML too'),
+    (r'private var effectivePreviewTime', 'pause-aware preview time helper present'),
+    (r'onChange\(of: closed\)', 'toggling closed off resets laps to avoid disabled-stepper deadlock'),
+    (r'while low \+ 1 < high', 'binary search used for preview interpolation'),
 ):
     ok(re.search(pattern, swift) is not None, label)
 for banned in ('選', '緯', '經', '虛擬', '設置', '路線', '點'):

@@ -29,12 +29,21 @@ public final class MapResources {
     private static final long MAX_CACHE = 32L * 1024 * 1024;
     private final Context context;
     private final File directory;
+    private final String userAgent;
     private final Semaphore networkSlots = new Semaphore(4);
+    private long approxCacheBytes = -1L;
     private int writes;
 
+    @SuppressWarnings("deprecation")
     public MapResources(Context context) {
         this.context = context.getApplicationContext();
-        directory = new File(context.getCacheDir(), "road-tiles-v1");
+        String version = "1.0.25";
+        try {
+            String name = this.context.getPackageManager().getPackageInfo(this.context.getPackageName(), 0).versionName;
+            if (name != null && name.trim().length() > 0) version = name;
+        } catch (Exception ignored) { }
+        this.userAgent = "RouteLab/" + version + " (Android; local route planner)";
+        directory = new File(this.context.getCacheDir(), "road-tiles-v1");
         directory.mkdirs();
     }
     public static boolean isLocal(Uri uri) {
@@ -84,7 +93,7 @@ public final class MapResources {
             connection.setConnectTimeout(6000);
             connection.setReadTimeout(6000);
             connection.setInstanceFollowRedirects(false);
-            connection.setRequestProperty("User-Agent", "RouteLab/1.0.9 (Android; local route planner)");
+            connection.setRequestProperty("User-Agent", userAgent);
             connection.setRequestProperty("Accept", "image/png,image/jpeg");
             if (connection.getResponseCode() != 200) throw new IOException("Map HTTP " + connection.getResponseCode());
             byte[] bytes;
@@ -122,21 +131,39 @@ public final class MapResources {
     private synchronized void cache(File file, byte[] bytes) {
         File temporary = new File(directory, file.getName() + ".tmp");
         try {
+            long previousSize = file.isFile() ? file.length() : 0L;
             try (FileOutputStream output = new FileOutputStream(temporary)) { output.write(bytes); }
-            if (!temporary.renameTo(file)) temporary.delete();
-            if (++writes % 4 == 1) prune();
+            if (!temporary.renameTo(file)) {
+                temporary.delete();
+                return;
+            }
+            if (approxCacheBytes < 0L) {
+                approxCacheBytes = scanCacheBytes();
+            } else {
+                approxCacheBytes = Math.max(0L, approxCacheBytes - previousSize + bytes.length);
+            }
+            writes++;
+            if (approxCacheBytes > MAX_CACHE || writes % 64 == 0) prune();
         } catch (IOException ignored) { temporary.delete(); }
+    }
+    private long scanCacheBytes() {
+        File[] files = directory.listFiles((dir, name) -> name.endsWith(".tile"));
+        if (files == null) return 0L;
+        long total = 0L;
+        for (File file : files) total += file.length();
+        return total;
     }
     private void prune() {
         File[] files = directory.listFiles((dir, name) -> name.endsWith(".tile"));
-        if (files == null) return;
+        if (files == null) { approxCacheBytes = 0L; return; }
         long total = 0; for (File file : files) total += file.length();
-        if (total <= MAX_CACHE) return;
+        if (total <= MAX_CACHE) { approxCacheBytes = total; return; }
         Arrays.sort(files, Comparator.comparingLong(File::lastModified));
         for (File file : files) {
             long size = file.length(); if (file.delete()) total -= size;
             if (total <= MAX_CACHE * 3 / 4) break;
         }
+        approxCacheBytes = Math.max(0L, total);
     }
     private static WebResourceResponse image(byte[] bytes) {
         String type = bytes[0] == (byte)0xff ? "image/jpeg" : "image/png";

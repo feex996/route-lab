@@ -24,7 +24,7 @@ import javax.net.ssl.HttpsURLConnection;
 public final class MapResources {
     public static final String ORIGIN = "https://appassets.androidplatform.net";
     public static final String HOME = ORIGIN + "/assets/index.html";
-    private static final Pattern TILE = Pattern.compile("^/tiles/(hot|osmde|osm)/(\\d{1,2})/(\\d{1,7})/(\\d{1,7})\\.png$");
+    private static final Pattern TILE = Pattern.compile("^/tiles/(hot|osmde|osm|amap|amapst|amaprd)/(\\d{1,2})/(\\d{1,7})/(\\d{1,7})\\.(png|jpg)$");
     private static final long FRESH_MS = 7L * 24 * 60 * 60 * 1000;
     private static final long MAX_CACHE = 32L * 1024 * 1024;
     private final Context context;
@@ -66,16 +66,25 @@ public final class MapResources {
         try {
             acquired = networkSlots.tryAcquire(2, TimeUnit.SECONDS);
             if (!acquired) return stale != null ? image(stale) : failure(503, "Map busy; retry");
-            String address = "hot".equals(source)
-                ? "https://a.tile.openstreetmap.fr/hot/" + z + "/" + x + "/" + y + ".png"
-                : "osmde".equals(source)
-                ? "https://tile.openstreetmap.de/" + z + "/" + x + "/" + y + ".png"
-                : "https://tile.openstreetmap.org/" + z + "/" + x + "/" + y + ".png";
+            String address;
+            if ("amap".equals(source)) {
+                address = "https://webrd0" + ((x + y) % 4 + 1) + ".is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=" + x + "&y=" + y + "&z=" + z;
+            } else if ("amapst".equals(source)) {
+                address = "https://webst0" + ((x + y) % 4 + 1) + ".is.autonavi.com/appmaptile?style=6&x=" + x + "&y=" + y + "&z=" + z;
+            } else if ("amaprd".equals(source)) {
+                address = "https://webst0" + ((x + y) % 4 + 1) + ".is.autonavi.com/appmaptile?style=8&x=" + x + "&y=" + y + "&z=" + z;
+            } else if ("hot".equals(source)) {
+                address = "https://a.tile.openstreetmap.fr/hot/" + z + "/" + x + "/" + y + ".png";
+            } else if ("osmde".equals(source)) {
+                address = "https://tile.openstreetmap.de/" + z + "/" + x + "/" + y + ".png";
+            } else {
+                address = "https://tile.openstreetmap.org/" + z + "/" + x + "/" + y + ".png";
+            }
             connection = (HttpsURLConnection) new URL(address).openConnection();
             connection.setConnectTimeout(6000);
             connection.setReadTimeout(6000);
             connection.setInstanceFollowRedirects(false);
-            connection.setRequestProperty("User-Agent", "RouteLab/1.0.6 (Android; local route planner)");
+            connection.setRequestProperty("User-Agent", "RouteLab/1.0.9 (Android; local route planner)");
             connection.setRequestProperty("Accept", "image/png,image/jpeg");
             if (connection.getResponseCode() != 200) throw new IOException("Map HTTP " + connection.getResponseCode());
             byte[] bytes;

@@ -61,6 +61,9 @@ public final class MainActivity extends Activity {
     private volatile boolean probeActive;
     private volatile JSONObject probeLocation;
     private volatile int probeCount;
+    private int probeGeneration;
+    private volatile boolean pageForeground;
+    private final ProbeDiagnostics probeDiagnostics = new ProbeDiagnostics();
     private MapResources mapResources;
 
     @Override public void onCreate(Bundle state) {
@@ -128,12 +131,14 @@ public final class MainActivity extends Activity {
     public final class Bridge {
         @JavascriptInterface public String getState() {
             JSONObject out = MockLocationService.snapshot();
+            observeProbeOutput(out);
             try {
-                out.put("version", "1.0.6");
+                out.put("version", "1.0.8");
                 if (!out.has("waiting")) out.put("waiting", false);
                 if (!out.has("countdownSeconds")) out.put("countdownSeconds", 0);
                 out.put("probeActive", probeActive).put("probeCount", probeCount);
-                out.put("probeLocation", probeLocation == null ? JSONObject.NULL : probeLocation);
+                JSONObject lastProbe = probeLocation;
+                out.put("probeLocation", lastProbe == null ? JSONObject.NULL : probeSnapshot(lastProbe, out));
                 String fixed = prefs.getString("fixed_position", "");
                 out.put("savedFixedPosition", fixed.length() == 0 ? JSONObject.NULL : new JSONObject(fixed));
                 out.put("locating", locating);
@@ -142,8 +147,11 @@ public final class MainActivity extends Activity {
                 out.put("fineLocationGranted", checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED);
                 String saved = prefs.getString("saved_plan", "");
                 out.put("savedPlan", saved.length() == 0 ? JSONObject.NULL : new JSONObject(saved));
-                if (localError.length() > 0) out.put("error", localError);
-                if (localNotice.length() > 0) out.put("notice", localNotice);
+                String serviceError = out.optString("error", "");
+                if (localError.length() > 0 && !serviceError.contains(localError)) {
+                    out.put("error", serviceError.length() == 0 ? localError : serviceError + "；" + localError);
+                }
+                if (localNotice.length() > 0 && out.optString("error", "").length() == 0) out.put("notice", localNotice);
             } catch (JSONException ignored) { }
             return out.toString();
         }
@@ -322,6 +330,7 @@ public final class MainActivity extends Activity {
     }
 
     private void locateRealPosition() {
+        if (!pageForeground) return;
         stopLocationUpdates();
         foundLocation = false;
         if (Build.VERSION.SDK_INT >= 28 && !locations.isLocationEnabled()) {
@@ -383,23 +392,54 @@ public final class MainActivity extends Activity {
         } catch (JSONException ignored) { }
     }
 
+    private void observeProbeOutput(JSONObject output) {
+        probeDiagnostics.observe(output.optLong("runId", 0), output.optBoolean("running"),
+            SystemClock.elapsedRealtime(), output.optDouble("latitude", Double.NaN),
+            output.optDouble("longitude", Double.NaN), output.optDouble("speedMps", 0));
+    }
+
+    private JSONObject probeSnapshot(JSONObject source, JSONObject output) throws JSONException {
+        JSONObject result = new JSONObject(source.toString());
+        long now = SystemClock.elapsedRealtime();
+        long callbackTime = source.optLong("elapsedRealtimeMillis", 0);
+        ProbeDiagnostics.Result diagnostic = probeDiagnostics.diagnose(source.optLong("runId", 0),
+            callbackTime, now, source.optDouble("latitude", Double.NaN),
+            source.optDouble("longitude", Double.NaN), source.optDouble("accuracy", Double.NaN));
+        boolean sameRun = output.optBoolean("running") && source.optLong("runId", 0) == output.optLong("runId", -1);
+        result.put("ageMillis", diagnostic.ageMillis < 0 ? JSONObject.NULL : diagnostic.ageMillis)
+            .put("freshness", diagnostic.freshness).put("sameRun", sameRun)
+            .put("comparison", sameRun ? diagnostic.comparison : "unknown")
+            .put("distanceMeters", sameRun && Double.isFinite(diagnostic.distanceMeters) ? diagnostic.distanceMeters : JSONObject.NULL)
+            .put("outputTimeDeltaMillis", sameRun && diagnostic.outputTimeDeltaMillis >= 0 ? diagnostic.outputTimeDeltaMillis : JSONObject.NULL)
+            .put("toleranceMeters", sameRun && Double.isFinite(diagnostic.toleranceMeters) ? diagnostic.toleranceMeters : JSONObject.NULL);
+        return result;
+    }
+
     private void startLocationProbeNow() {
+        if (!pageForeground) return;
         if (!MockLocationService.isRunning()) { sendProbeError("请先启动定点或路线模拟，再开始回读测试"); return; }
         stopLocationProbeInternal("", false);
+        final int generation = probeGeneration;
+        final long runId = MockLocationService.snapshot().optLong("runId", 0);
+        observeProbeOutput(MockLocationService.snapshot());
         probeActive = true;
         probeCount = 0;
         probeLocation = null;
         probeListener = new LocationListener() {
             @Override public void onLocationChanged(Location value) {
-                if (!probeActive || value == null) return;
-                if (!MockLocationService.isRunning()) {
-                    stopLocationProbeInternal("模拟已结束，回读监听已结束", true);
+                if (!pageForeground || generation != probeGeneration || !probeActive || value == null) return;
+                JSONObject output = MockLocationService.snapshot();
+                if (!output.optBoolean("running") || output.optLong("runId", 0) != runId) {
+                    stopLocationProbeInternal("模拟会话已结束或切换，请重新开始回读", true);
                     return;
                 }
+                observeProbeOutput(output);
                 boolean mock = Build.VERSION.SDK_INT >= 31 ? value.isMock() : value.isFromMockProvider();
                 try {
                     JSONObject result = new JSONObject()
                         .put("type", "probeLocation")
+                        .put("runId", runId)
+                        .put("elapsedRealtimeMillis", ProbeDiagnostics.callbackMillis(value.getElapsedRealtimeNanos(), SystemClock.elapsedRealtimeNanos()))
                         .put("latitude", value.getLatitude())
                         .put("longitude", value.getLongitude())
                         .put("provider", value.getProvider() == null ? "unknown" : value.getProvider())
@@ -409,7 +449,7 @@ public final class MainActivity extends Activity {
                         .put("timestamp", value.getTime());
                     probeLocation = result;
                     probeCount++;
-                    sendEvent(result);
+                    sendEvent(probeSnapshot(result, output));
                 } catch (JSONException ignored) { }
             }
             @Override public void onStatusChanged(String provider, int status, Bundle extras) { }
@@ -435,9 +475,11 @@ public final class MainActivity extends Activity {
         sendProbeStatus("正在监听 GPS／网络回调；等待系统位置更新");
         probeMonitor = new Runnable() {
             @Override public void run() {
-                if (!probeActive) return;
-                if (!MockLocationService.isRunning()) {
-                    stopLocationProbeInternal("模拟已结束，回读监听已结束", true);
+                if (!pageForeground || generation != probeGeneration || !probeActive) return;
+                JSONObject output = MockLocationService.snapshot();
+                observeProbeOutput(output);
+                if (!output.optBoolean("running") || output.optLong("runId", 0) != runId) {
+                    stopLocationProbeInternal("模拟会话已结束或切换，回读监听已结束", true);
                 } else main.postDelayed(this, 500);
             }
         };
@@ -445,6 +487,7 @@ public final class MainActivity extends Activity {
     }
 
     private void stopLocationProbeInternal(String reason, boolean notify) {
+        probeGeneration++;
         if (probeMonitor != null) { main.removeCallbacks(probeMonitor); probeMonitor = null; }
         if (probeListener != null) {
             try { locations.removeUpdates(probeListener); } catch (RuntimeException ignored) { }
@@ -624,6 +667,18 @@ public final class MainActivity extends Activity {
         return text == null || text.length() == 0 ? "操作未完成，请检查权限或文件格式" : text;
     }
 
+    @Override protected void onStart() {
+        super.onStart();
+        pageForeground = true;
+    }
+    @Override protected void onStop() {
+        pageForeground = false;
+        if ("locate".equals(pendingAction) || "probe".equals(pendingAction)) pendingAction = "";
+        stopLocationProbeInternal("页面已离开，回读已停止", true);
+        stopLocationUpdates();
+        // User-started foreground mock service deliberately continues in the background.
+        super.onStop();
+    }
     @Override protected void onResume() {
         super.onResume();
         MockLocationService.recoverStaleProviders(this);

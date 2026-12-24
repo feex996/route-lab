@@ -31,7 +31,7 @@ def main():
 
     run(tools['node'], '--check', ROOT / 'app' / 'assets' / 'app.js')
     run(tools['node'], ROOT / 'tests' / 'ui-test.cjs')
-    names = ('RouteEngine', 'PaceProfile', 'FixedPosition', 'GpxSampler')
+    names = ('RouteEngine', 'PaceProfile', 'FixedPosition', 'GpxSampler', 'ProbeDiagnostics')
     source_dir = ROOT / 'app' / 'src' / 'dev' / 'dsh' / 'routelab'
     sources = [source_dir / (name + '.java') for name in (*names, 'AppPlan')]
     sources += [ROOT / 'tests' / (name + 'Test.java') for name in names]

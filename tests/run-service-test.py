@@ -19,10 +19,24 @@ public class PackageManager { public static final int PERMISSION_GRANTED=0; }'''
 public class ServiceInfo { public static final int FOREGROUND_SERVICE_TYPE_LOCATION=8; }''',
 'android/content/SharedPreferences.java': '''package android.content;
 public class SharedPreferences {
- public boolean installed;
+ public static class Disk { public boolean installed; }
+ public final Disk disk;
+ public boolean installed,failCommitTrue,failCommitFalse;
+ public int commits,applies;
+ public SharedPreferences(){this(new Disk());}
+ public SharedPreferences(Disk disk){this.disk=disk;installed=disk.installed;}
  public boolean getBoolean(String key,boolean fallback){return installed;}
  public Editor edit(){return new Editor();}
- public class Editor { public Editor putBoolean(String key,boolean value){installed=value;return this;} public void apply(){} }
+ public class Editor {
+  private boolean value;
+  public Editor putBoolean(String key,boolean value){this.value=value;return this;}
+  public boolean commit(){
+   commits++; installed=value; // Android may change its cache even when disk writing fails.
+   if(value?failCommitTrue:failCommitFalse)return false;
+   disk.installed=value;return true;
+  }
+  public void apply(){applies++;installed=value;} // Deliberately not durable across a process death.
+ }
 }''',
 'android/content/Context.java': '''package android.content;
 import android.app.*; import android.location.*; import android.os.*;
@@ -34,7 +48,7 @@ public class Context {
  public final AppOpsManager testOps=new AppOpsManager();
  public final NotificationManager testNotifications=new NotificationManager();
  public final PowerManager testPower=new PowerManager();
- public final SharedPreferences testPrefs=new SharedPreferences();
+ public SharedPreferences testPrefs=new SharedPreferences();
  public Object getSystemService(String name){
   if(LOCATION_SERVICE.equals(name))return testLocations;
   if(APP_OPS_SERVICE.equals(name))return testOps;
@@ -121,6 +135,56 @@ public class PendingIntent {
 }''',
 'android/location/Criteria.java': '''package android.location;
 public class Criteria { public static final int POWER_LOW=1,ACCURACY_FINE=1; }''',
+'android/content/ContentProvider.java': '''package android.content;
+import android.database.Cursor; import android.net.Uri;
+public abstract class ContentProvider {
+ public Context getContext(){return null;}
+ public abstract boolean onCreate();
+ public abstract Cursor query(Uri uri,String[] projection,String selection,String[] selectionArgs,String sortOrder);
+ public abstract String getType(Uri uri);
+ public abstract Uri insert(Uri uri,ContentValues values);
+ public abstract int delete(Uri uri,String selection,String[] selectionArgs);
+ public abstract int update(Uri uri,ContentValues values,String selection,String[] selectionArgs);
+}''',
+'android/content/ContentValues.java': 'package android.content; public class ContentValues {}',
+'android/database/Cursor.java': '''package android.database;
+public interface Cursor {
+ int getColumnIndexOrThrow(String name);
+ double getDouble(int index); long getLong(int index); String getString(int index);
+ boolean isNull(int index); int getCount(); boolean moveToNext(); void close();
+}''',
+'android/database/MatrixCursor.java': '''package android.database;
+import java.util.ArrayList; import java.util.List;
+public class MatrixCursor implements Cursor {
+ private final String[] columns; private final List<Object[]> rows=new ArrayList<Object[]>(); private int position=-1;
+ public MatrixCursor(String[] columnNames){this(columnNames,1);}
+ public MatrixCursor(String[] columnNames,int capacity){columns=columnNames;}
+ public void addRow(Object[] values){rows.add(values);}
+ public int getColumnIndexOrThrow(String name){
+  for(int i=0;i<columns.length;i++){if(columns[i].equals(name))return i;}
+  throw new IllegalArgumentException(name);
+ }
+ public double getDouble(int index){Object v=current()[index];return v instanceof Number?((Number)v).doubleValue():v instanceof String?Double.parseDouble((String)v):Double.NaN;}
+ public long getLong(int index){Object v=current()[index];return v instanceof Number?((Number)v).longValue():v instanceof String?Long.parseLong((String)v):0L;}
+ public String getString(int index){Object v=current()[index];return v==null?null:String.valueOf(v);}
+ public boolean isNull(int index){return current()[index]==null;}
+ public int getCount(){return rows.size();}
+ public boolean moveToNext(){return ++position<rows.size();}
+ public void close(){}
+ private Object[] current(){
+  if(position<0||position>=rows.size())throw new IllegalStateException("cursor not on a row");
+  return rows.get(position);
+ }
+}''',
+'android/net/Uri.java': '''package android.net;
+public class Uri {
+ private final String text;
+ private Uri(String text){this.text=text;}
+ public static Uri parse(String text){return new Uri(text);}
+ public String toString(){return text;}
+ public boolean equals(Object other){return other instanceof Uri && ((Uri)other).text.equals(text);}
+ public int hashCode(){return text.hashCode();}
+}''',
 'android/location/Location.java': '''package android.location;
 public class Location {
  public String provider; public double latitude,longitude,altitude; public float accuracy,speed,bearing,speedAccuracy,bearingAccuracy; public long time,nanos;
@@ -135,15 +199,17 @@ public class Location {
 'android/location/LocationManager.java': '''package android.location;
 import java.util.*;
 public class LocationManager {
- public static final String GPS_PROVIDER="gps",NETWORK_PROVIDER="network";
+ public static final String GPS_PROVIDER="gps",NETWORK_PROVIDER="network",FUSED_PROVIDER="fused";
  public boolean enabled=true; public String failAdd="",failOutput="",failRemove=""; public int updates,adds,removes;
- public long addMillis,outputMillis; public Runnable beforeOutput;
+ public long addMillis,outputMillis; public Runnable beforeOutput,beforeAdd,afterAdd;
  public final Set<String> providers=new HashSet<String>();
  public final Map<String,Location> fixes=new HashMap<String,Location>();
  public boolean isLocationEnabled(){return enabled;} public boolean isProviderEnabled(String p){return enabled;}
  public void addTestProvider(String name,boolean a,boolean b,boolean c,boolean d,boolean e,boolean f,boolean g,int power,int accuracy){
+  if(beforeAdd!=null)beforeAdd.run();
   if(failAdd.equals(name))throw new SecurityException("add failure");
   if(!providers.add(name))throw new IllegalArgumentException("exists"); adds++;
+  if(afterAdd!=null)afterAdd.run();
   android.os.SystemClock.now+=addMillis;
  }
  public void setTestProviderEnabled(String name,boolean value){if(!providers.contains(name))throw new IllegalArgumentException(name);}
@@ -166,7 +232,8 @@ import java.util.*;
 public class Handler {
  public static final List<Runnable> queue=new ArrayList<Runnable>();
  public Handler(Looper l){} public boolean post(Runnable r){queue.add(r);return true;}
- public boolean postDelayed(Runnable r,long ms){queue.add(r);return true;}
+ public static long lastDelay=-1;
+ public boolean postDelayed(Runnable r,long ms){queue.add(r);lastDelay=ms;return true;}
  public void removeCallbacks(Runnable r){while(queue.remove(r)){} }
  public static void runNext(){if(queue.isEmpty())throw new AssertionError("no scheduled ticker");queue.remove(0).run();}
 }''',
@@ -178,8 +245,13 @@ public class Looper { public static Looper getMainLooper(){return new Looper();}
 public class SystemClock { public static long now=10000; public static long elapsedRealtime(){return now;} public static long elapsedRealtimeNanos(){return now*1000000L;} }''',
 'android/os/PowerManager.java': '''package android.os;
 public class PowerManager {
- public static final int PARTIAL_WAKE_LOCK=1; public WakeLock last;
- public WakeLock newWakeLock(int kind,String tag){last=new WakeLock();return last;}
+ public static final int PARTIAL_WAKE_LOCK=1, SCREEN_BRIGHT_WAKE_LOCK=6, ACQUIRE_CAUSES_WAKEUP=0x10000000;
+ public WakeLock last, lastScreen; public java.util.List<WakeLock> all=new java.util.ArrayList<WakeLock>();
+ public WakeLock newWakeLock(int kind,String tag){
+   WakeLock lock=new WakeLock();
+   if((kind & SCREEN_BRIGHT_WAKE_LOCK)==SCREEN_BRIGHT_WAKE_LOCK) lastScreen=lock; else last=lock;
+   all.add(lock); return lock;
+ }
  public static class WakeLock { public boolean held; public void setReferenceCounted(boolean b){} public void acquire(){held=true;} public boolean isHeld(){return held;} public void release(){held=false;} }
 }''',
 'dev/dsh/routelab/MainActivity.java': 'package dev.dsh.routelab; public class MainActivity {}',
@@ -197,7 +269,9 @@ with tempfile.TemporaryDirectory(prefix='route-lab-service-test-') as directory:
         target.write_text(content, encoding='utf-8')
         files.append(target)
     app = ROOT / 'app/src/dev/dsh/routelab'
-    files.extend(app / name for name in ('RouteEngine.java', 'AppPlan.java', 'PaceProfile.java', 'FixedPosition.java', 'MockLocationService.java'))
+    files.extend(app / name for name in ('RouteEngine.java', 'AppPlan.java', 'PaceProfile.java', 'FixedPosition.java', 'MockLocationService.java', 'RouteStateProvider.java'))
     files.append(ROOT / 'tests/MockLocationServiceTest.java')
+    files.append(ROOT / 'tests/RouteStateProviderTest.java')
     subprocess.run(['javac', '--release', '8', '-encoding', 'UTF-8', '-classpath', str(JSON), '-d', str(work / 'classes'), *map(str, files)], check=True)
     subprocess.run(['java', '-cp', str(work / 'classes') + os.pathsep + str(JSON), 'dev.dsh.routelab.MockLocationServiceTest'], check=True)
+    subprocess.run(['java', '-cp', str(work / 'classes') + os.pathsep + str(JSON), 'dev.dsh.routelab.RouteStateProviderTest'], check=True)

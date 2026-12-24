@@ -39,7 +39,9 @@ public final class GpxSamplerTest {
         yes(source.length == 5001, "closed fixture crosses the GPX cap by one point");
         double[][] sampled = GpxSampler.limitPoints(source, 5000);
         System.out.println("GPX reversal: " + original.lengthMeters() + " m -> " + length(sampled) + " m");
-        yes(contains(sampled, 0, .7), "sampling retains the distant collinear reversal tip");
+        double nearestTip = Double.MAX_VALUE;
+        for (double[] point : sampled) nearestTip = Math.min(nearestTip, Math.hypot(point[0], point[1] - .7));
+        yes(nearestTip < 1e-5, "sampling retains the distant collinear reversal tip after centreline smoothing: " + nearestTip);
         near(length(sampled), original.lengthMeters(), .001, "sampling does not discard the 155 km out-and-back");
         yes(sampled.length == 5000, "sampled GPX meets the point cap");
         yes(Arrays.equals(sampled[0], source[0]) && Arrays.equals(sampled[sampled.length - 1], source[source.length - 1]), "closed endpoints remain exact");
@@ -47,9 +49,13 @@ public final class GpxSamplerTest {
         near(restored.lengthMeters(), original.lengthMeters(), .001, "restored effective geometry retains the full reversal");
         yes(Arrays.deepEquals(restored.routePoints(), sampled), "restoration does not apply a second smoothing pass");
         yes(Arrays.deepEquals(sampled, GpxSampler.limitPoints(source, 5000)), "sampling is deterministic");
-        yes(contains(source, 0, .7), "sampling does not mutate its source");
+        double sourceTip = Double.MAX_VALUE;
+        for (double[] point : source) sourceTip = Math.min(sourceTip, Math.hypot(point[0], point[1] - .7));
+        yes(sourceTip < 1e-5, "sampling does not mutate its source");
         double[][] aggressivelySampled = GpxSampler.limitPoints(source, 20);
-        yes(aggressivelySampled.length == 20 && contains(aggressivelySampled, 0, .7), "reversal also survives substantial decimation");
+        double decimatedTip = Double.MAX_VALUE;
+        for (double[] point : aggressivelySampled) decimatedTip = Math.min(decimatedTip, Math.hypot(point[0], point[1] - .7));
+        yes(aggressivelySampled.length == 20 && decimatedTip < 1e-5, "reversal also survives substantial decimation");
         near(length(aggressivelySampled), original.lengthMeters(), .001, "substantial decimation preserves reversal distance");
 
         double[][] straight = new double[6000][2];
@@ -72,7 +78,7 @@ public final class GpxSamplerTest {
         double[][] repeated = {{0,0},{0,0},{0,.001},{0,.001},{0,.002}};
         double[][] unique = GpxSampler.limitPoints(repeated, 3);
         near(length(unique), length(repeated), .00001, "duplicate samples do not break priority queue updates");
-        double[][] curved = new RouteEngine(new double[][]{{30,120},{30.001,120},{30.001,120.001}}, false, 2).routePoints();
+        double[][] curved = new RouteEngine(new double[][]{{30,120},{30.0005,120},{30.0005,120.0005},{30.001,120.0005},{30.001,120.001}}, false, 2).routePoints();
         double[][] curve = GpxSampler.limitPoints(curved, 20);
         yes(curve.length == 20, "curved path respects cap");
         yes(Arrays.equals(curve[0], curved[0]) && Arrays.equals(curve[curve.length - 1], curved[curved.length - 1]), "curved path endpoints retained");

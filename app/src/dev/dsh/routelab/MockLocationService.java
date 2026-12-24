@@ -36,11 +36,30 @@ public final class MockLocationService extends Service {
     private static final String CHANNEL = "route_simulation";
     private static final int NOTIFICATION_ID = 37;
     private static final Object LOCK = new Object();
+    /** Mock locations per second for receiving apps; higher cadence keeps their
+     *  trail free of long straight chords whenever an update is dropped. */
+    private static final long OUTPUT_INTERVAL_MS = 250L;
+    private PowerManager powerManager;
+    private PowerManager.WakeLock screenWakeLock;
+    private static double measuredFactor = 1.0;
     private static boolean running, paused, finished, waiting;
     private static double distance, elapsed, total, speed, countdown, latitude = Double.NaN, longitude = Double.NaN;
+    private static double bearing;
     private static int pace = 360, paceVariation, startDelay;
     private static long runId;
-    private static String error = "", notice = "", mode = "route";
+    private static String error = "", notice = "", mode = "route", recoveryError = "";
+    // A failed SharedPreferences.commit() can still update its in-process cache.
+    // Keep an independent latch until removal AND the clean record are confirmed.
+    private static boolean recoveryRequired;
+    private static final String RECOVERY_KEY = "providers_installed";
+    /**
+     * "fused" is where most running apps read from (LocationManager.FUSED_PROVIDER,
+     * API 31+). Leaving it unmocked mixes the phone's real fixes with the simulated
+     * ones, which receivers draw as jumps back and forth across the route.
+     */
+    private static final String FUSED_PROVIDER = "fused";
+    private static final String REMOVE_FAILURE = "未能确认模拟定位已移除。请在开发者选项中取消模拟定位应用，并重新开关系统定位";
+    private static final String RECORD_FAILURE = "模拟定位已移除，但恢复记录未能同步清除；请重试清理，确认成功前不会开始新的模拟";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final List<String> installed = new ArrayList<String>();
@@ -49,14 +68,25 @@ public final class MockLocationService extends Service {
     private FixedPosition fixedPosition;
     private PaceProfile paceProfile;
     private PowerManager.WakeLock wakeLock;
-    private long startTime, pausedTime, pauseStart, lastNotification;
+    private long startTime, pausedTime, pauseStart, lastNotification, nextTickAt;
     private boolean active, isPaused;
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
             if (!active) return;
             try {
                 tick();
-                if (active) handler.postDelayed(this, 1000);
+                if (active) {
+                    long now = SystemClock.elapsedRealtime();
+                    long delay = nextTickAt - now;
+                    if (delay <= 0) {
+                        // Advance to the first future deadline; this keeps normal
+                        // work time inside the cadence and skips missed ticks.
+                        long missed = (now - nextTickAt) / OUTPUT_INTERVAL_MS + 1;
+                        nextTickAt += missed * OUTPUT_INTERVAL_MS;
+                        delay = nextTickAt - now;
+                    }
+                    handler.postDelayed(this, delay);
+                }
             } catch (RuntimeException e) {
                 end(false, readableError(e));
             }
@@ -86,25 +116,53 @@ public final class MockLocationService extends Service {
                 value.put("startDelaySeconds", startDelay).put("countdownSeconds", countdown).put("waiting", waiting);
                 value.put("latitude", Double.isNaN(latitude) ? JSONObject.NULL : latitude);
                 value.put("longitude", Double.isNaN(longitude) ? JSONObject.NULL : longitude);
-                value.put("error", error).put("notice", notice);
+                value.put("bearingDeg", bearing);
+                value.put("error", mergeErrors(error, recoveryError)).put("notice", recoveryError.length() > 0 ? "模拟定位恢复清理未确认，请检查错误提示" : notice);
             } catch (JSONException ignored) { }
             return value;
         }
     }
 
-    /** Recover this app's providers after its previous process was interrupted. */
+    /** Recovery only removes output; it never resumes a previous simulation. */
     public static void recoverStaleProviders(Context context) {
-        if (isRunning() || !mockAllowed(context)) return;
+        if (isRunning()) return;
+        String failure = removeRecordedProviders(context, false);
+        synchronized (LOCK) { recoveryError = failure; }
+    }
+
+    private static String mergeErrors(String first, String second) {
+        if (first.length() == 0) return second;
+        if (second.length() == 0 || first.contains(second)) return first;
+        return first + "；" + second;
+    }
+
+    private static String removeRecordedProviders(Context context, boolean hasInstalled) {
         SharedPreferences prefs = context.getSharedPreferences("route_lab", MODE_PRIVATE);
-        if (!prefs.getBoolean("providers_installed", false)) return;
+        synchronized (LOCK) {
+            if (!hasInstalled && !recoveryRequired && !prefs.getBoolean(RECOVERY_KEY, false)) return "";
+            recoveryRequired = true;
+        }
+        if (!mockAllowed(context)) return REMOVE_FAILURE;
         LocationManager lm = (LocationManager) context.getSystemService(LOCATION_SERVICE);
         boolean failed = false;
-        for (String provider : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
+        for (String provider : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, FUSED_PROVIDER}) {
             try { lm.removeTestProvider(provider); }
-            catch (IllegalArgumentException ignored) { }
+            catch (IllegalArgumentException ignored) { /* Already absent is an idempotent success. */ }
             catch (RuntimeException ignored) { failed = true; }
         }
-        if (!failed) prefs.edit().putBoolean("providers_installed", false).apply();
+        if (failed) return REMOVE_FAILURE;
+        boolean cleared;
+        try { cleared = prefs.edit().putBoolean(RECOVERY_KEY, false).commit(); }
+        catch (RuntimeException e) { cleared = false; }
+        if (!cleared) {
+            // commit(false) may have changed the cache. Reassert the conservative
+            // record, but retain the latch and warning even if this write fails too.
+            try { prefs.edit().putBoolean(RECOVERY_KEY, true).commit(); }
+            catch (RuntimeException ignored) { }
+            return RECORD_FAILURE;
+        }
+        synchronized (LOCK) { recoveryRequired = false; }
+        return "";
     }
 
     @Override public void onCreate() {
@@ -169,21 +227,30 @@ public final class MockLocationService extends Service {
             : locations.isProviderEnabled(LocationManager.GPS_PROVIDER);
         if (!locationEnabled) throw new IllegalStateException("请先打开手机的系统定位开关");
         recoverStaleProviders(this);
+        synchronized (LOCK) {
+            if (!active && recoveryError.length() > 0) throw new IllegalStateException(recoveryError);
+        }
     }
 
     private void begin(AppPlan next) {
         boolean reuseOutput = active;
         long thisRunId;
         synchronized (LOCK) { thisRunId = Math.max(System.currentTimeMillis(), runId + 1); }
-        PaceProfile nextProfile = new PaceProfile(next.totalMeters(), next.speedMps(), next.paceVariationPercent, thisRunId);
+        // Receivers measure distance from the positions they get, and the human-like
+        // deviation makes that traced path slightly longer than the drawn route.
+        // Pacing is divided by that measured factor so the reported pace stays at
+        // the configured value instead of looking faster than the preset.
+        measuredFactor = next.route.deviationLengthFactor();
+        PaceProfile nextProfile = new PaceProfile(next.totalMeters(), next.speedMps() / measuredFactor, next.paceVariationPercent, thisRunId);
         plan = next;
         fixedPosition = null;
         paceProfile = nextProfile;
         synchronized (LOCK) {
             mode = "route"; running = false; paused = false; finished = false; distance = 0; elapsed = 0;
-            total = plan.totalMeters(); pace = plan.paceSeconds; paceVariation = plan.paceVariationPercent;
+            total = plan.totalMeters() * measuredFactor; pace = plan.paceSeconds; paceVariation = plan.paceVariationPercent;
             startDelay = plan.startDelaySeconds; countdown = startDelay; waiting = startDelay > 0;
-            speed = waiting ? 0 : paceProfile.speedAt(0);
+            speed = waiting ? 0 : paceProfile.speedAt(0) * measuredFactor;
+            bearing = plan.route.sample(0).bearing;
             error = ""; notice = routeNotice(); runId = thisRunId;
             RouteEngine.Sample first = plan.route.sample(0);
             latitude = first.latitude; longitude = first.longitude;
@@ -221,12 +288,22 @@ public final class MockLocationService extends Service {
         Notification notification = buildNotification();
         if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
         else startForeground(NOTIFICATION_ID, notification);
+        // Durably record the intent BEFORE either provider can be installed.
+        // No injection is attempted when commit fails, even if its cache says true.
+        SharedPreferences prefs = getSharedPreferences("route_lab", MODE_PRIVATE);
+        if (!prefs.edit().putBoolean(RECOVERY_KEY, true).commit()) {
+            throw new IllegalStateException("恢复记录未能同步保存，已中止模拟定位启动");
+        }
+        synchronized (LOCK) { recoveryRequired = true; recoveryError = ""; }
         addProvider(LocationManager.GPS_PROVIDER);
         addProvider(LocationManager.NETWORK_PROVIDER);
+        addOptionalProvider(FUSED_PROVIDER);
         PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+        powerManager = power;
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RouteLab:simulation");
         wakeLock.setReferenceCounted(false);
         wakeLock.acquire();
+        acquireScreenWakeLock(power);
         startSession();
     }
 
@@ -240,15 +317,69 @@ public final class MockLocationService extends Service {
         tick(SystemClock.elapsedRealtime(), 0);
         // Provider installation and the first successful output are outside the route clock.
         startTime = SystemClock.elapsedRealtime();
+        nextTickAt = startTime + OUTPUT_INTERVAL_MS;
         synchronized (LOCK) { running = true; }
-        handler.postDelayed(ticker, 1000);
+        handler.postDelayed(ticker, OUTPUT_INTERVAL_MS);
+    }
+
+    /**
+     * Keeps the display on for the whole simulation, so the receiving running app can
+     * keep showing progress even when it is in the foreground and the phone is in a
+     * holder. The screen wake lock is separate from the CPU wake lock above and is
+     * released as soon as the session ends.
+     */
+    @SuppressWarnings("deprecation")
+    private void acquireScreenWakeLock(PowerManager power) {
+        try {
+            screenWakeLock = power.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP, "RouteLab:screen");
+            screenWakeLock.setReferenceCounted(false);
+            screenWakeLock.acquire();
+        } catch (RuntimeException ignored) {
+            // A vendor ROM may refuse the lock; simulation must still work.
+            screenWakeLock = null;
+        }
+    }
+
+    /**
+     * Some ROMs silently drop a screen wake lock while the app is in the background
+     * or when the display cycles. Re-acquire it on every tick so background runs keep
+     * the display on for the whole session.
+     */
+    private void ensureScreenWakeLock() {
+        if (powerManager == null) return;
+        try {
+            if (screenWakeLock == null) {
+                acquireScreenWakeLock(powerManager);
+            } else if (!screenWakeLock.isHeld()) {
+                screenWakeLock.acquire();
+            }
+        } catch (RuntimeException ignored) {
+            // Losing the lock must never interrupt location output.
+        }
+    }
+
+    private void releaseScreenWakeLock() {
+        try {
+            if (screenWakeLock != null && screenWakeLock.isHeld()) screenWakeLock.release();
+        } catch (RuntimeException ignored) {
+            // Releasing an already-revoked lock must never break cleanup.
+        }
+        screenWakeLock = null;
+    }
+
+    private void addOptionalProvider(String name) {
+        try {
+            addProvider(name);
+        } catch (RuntimeException ignored) {
+            // Some ROMs do not expose this provider; the mocked GPS/network still work.
+        }
     }
 
     private void addProvider(String name) {
         locations.addTestProvider(name, false, false, false, false, true, true, true,
             Criteria.POWER_LOW, Criteria.ACCURACY_FINE);
         installed.add(name);
-        getSharedPreferences("route_lab", MODE_PRIVATE).edit().putBoolean("providers_installed", true).apply();
         locations.setTestProviderEnabled(name, true);
     }
 
@@ -272,6 +403,7 @@ public final class MockLocationService extends Service {
     }
 
     private void tick() {
+        ensureScreenWakeLock();
         long now = SystemClock.elapsedRealtime();
         tick(now, sessionSeconds(now));
     }
@@ -281,6 +413,7 @@ public final class MockLocationService extends Service {
             outputLocation(fixedPosition.latitude, fixedPosition.longitude, 0, 0);
             synchronized (LOCK) {
                 latitude = fixedPosition.latitude; longitude = fixedPosition.longitude;
+                bearing = 0;
                 elapsed = seconds; distance = 0; speed = 0;
                 startDelay = 0; countdown = 0; waiting = false;
             }
@@ -294,15 +427,17 @@ public final class MockLocationService extends Service {
         boolean complete = routeSeconds >= paceProfile.totalSeconds() || traveled >= plan.totalMeters();
         if (complete) traveled = plan.totalMeters();
         double localDistance = complete ? plan.route.lengthMeters() : traveled % plan.route.lengthMeters();
-        RouteEngine.Sample sample = plan.route.sample(localDistance);
-        float outputSpeed = isPaused || pending || complete ? 0 : (float)paceProfile.speedAt(routeSeconds);
+        long lapIndex = Math.max(0L, Math.min((long) plan.laps - 1L, (long) Math.floor(traveled / Math.max(1e-9, plan.route.lengthMeters()))));
+        RouteEngine.Sample sample = plan.route.sampleDeviated(localDistance, lapIndex);
+        float outputSpeed = isPaused || pending || complete ? 0 : (float)(paceProfile.speedAt(routeSeconds) * plan.route.deviationLengthFactor());
         outputLocation(sample.latitude, sample.longitude, outputSpeed, (float) sample.bearing);
         synchronized (LOCK) {
             if (waiting != pending) lastNotification = 0;
             waiting = pending; countdown = remaining;
-            distance = traveled;
+            distance = traveled * measuredFactor;
             elapsed = Math.min(routeSeconds, paceProfile.totalSeconds());
             latitude = sample.latitude; longitude = sample.longitude;
+            bearing = sample.bearing;
             speed = outputSpeed;
             notice = routeNotice();
         }
@@ -311,7 +446,12 @@ public final class MockLocationService extends Service {
     }
 
     private void outputLocation(double lat, double lon, float outputSpeed, float bearing) {
-        for (String provider : installed) {
+        if (installed.isEmpty()) throw new IllegalStateException("没有可用的模拟定位提供者");
+        long wallTime = System.currentTimeMillis();
+        long elapsedNanos = SystemClock.elapsedRealtimeNanos();
+        List<String> providers = new ArrayList<String>(installed);
+        List<String> failed = new ArrayList<String>();
+        for (String provider : providers) {
             Location location = new Location(provider);
             location.setLatitude(lat);
             location.setLongitude(lon);
@@ -319,16 +459,35 @@ public final class MockLocationService extends Service {
             location.setAltitude(0);
             location.setSpeed(outputSpeed);
             location.setBearing(bearing);
-            location.setTime(System.currentTimeMillis());
-            location.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
+            // All providers in one tick describe the same sample. This avoids
+            // provider-dependent timestamp skew when a receiver merges them.
+            location.setTime(wallTime);
+            location.setElapsedRealtimeNanos(elapsedNanos);
             location.setSpeedAccuracyMetersPerSecond(0.2f);
             location.setBearingAccuracyDegrees(5f);
-            locations.setTestProviderLocation(provider, location);
+            try {
+                locations.setTestProviderLocation(provider, location);
+            } catch (RuntimeException failure) {
+                failed.add(provider);
+            }
+        }
+        if (!failed.isEmpty()) {
+            installed.removeAll(failed);
+            for (String provider : failed) {
+                try { locations.removeTestProvider(provider); }
+                catch (RuntimeException ignored) { }
+            }
+            synchronized (LOCK) {
+                error = "定位源 " + failed + " 输出失败，已继续使用其余定位源";
+            }
+        }
+        if (installed.isEmpty()) {
+            throw new IllegalStateException("所有模拟定位提供者均无法输出");
         }
     }
 
     private void updateNotification(long now) {
-        if (lastNotification == 0 || now - lastNotification >= 5000 || isPaused || waiting) {
+        if (lastNotification == 0 || now - lastNotification >= 5000 || isPaused || (waiting && now - lastNotification >= 1000)) {
             ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(NOTIFICATION_ID, buildNotification());
             lastNotification = now;
         }
@@ -363,30 +522,21 @@ public final class MockLocationService extends Service {
         String cleanupFailure = clearProviders();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         wakeLock = null;
+        releaseScreenWakeLock();
         synchronized (LOCK) {
             running = false; paused = false; waiting = false; countdown = 0; speed = 0; finished = completed;
-            error = failure.length() > 0 ? failure : cleanupFailure;
-            notice = error.length() > 0 ? "模拟定位已停止，请检查设置" : completed ? "路线已完成，已移除模拟定位" : "已停止，已移除模拟定位";
+            error = failure;
+            notice = mergeErrors(error, cleanupFailure).length() > 0 ? "模拟定位已停止，请检查设置" : completed ? "路线已完成，已移除模拟定位" : "已停止，已移除模拟定位";
         }
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
 
     private String clearProviders() {
-        boolean failed = false;
-        List<String> cleanup = new ArrayList<String>(installed);
-        if (cleanup.isEmpty() && getSharedPreferences("route_lab", MODE_PRIVATE).getBoolean("providers_installed", false)) {
-            cleanup.add(LocationManager.GPS_PROVIDER);
-            cleanup.add(LocationManager.NETWORK_PROVIDER);
-        }
-        for (String provider : cleanup) {
-            try { locations.removeTestProvider(provider); }
-            catch (IllegalArgumentException ignored) { }
-            catch (RuntimeException ignored) { failed = true; }
-        }
+        String failure = removeRecordedProviders(this, !installed.isEmpty());
         installed.clear();
-        if (!failed) getSharedPreferences("route_lab", MODE_PRIVATE).edit().putBoolean("providers_installed", false).apply();
-        return failed ? "未能确认模拟定位已移除。请在开发者选项中取消模拟定位应用，并重新开关系统定位" : "";
+        synchronized (LOCK) { recoveryError = failure; }
+        return failure;
     }
 
     private static String readableError(Throwable e) {
@@ -402,12 +552,12 @@ public final class MockLocationService extends Service {
             String failure = clearProviders();
             synchronized (LOCK) {
                 running = false; paused = false; waiting = false; countdown = 0; speed = 0;
-                error = failure;
-                notice = "定位服务已结束";
+                notice = failure.length() > 0 ? "定位服务已结束，恢复清理未确认" : "定位服务已结束";
             }
         }
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         wakeLock = null;
+        releaseScreenWakeLock();
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }

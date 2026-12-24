@@ -9,8 +9,27 @@ public final class RouteEngine {
     private static final double R = 6371008.8;
     private static final double CORNER_RADIUS_METERS = 8.0;
     private static final double PATH_SAMPLE_METERS = 5.0;
+    private static final double WANDER_PERIOD_SLOW = 240.0;
+    private static final double WANDER_PERIOD_MID = 90.0;
+    private static final double WANDER_PERIOD_FINE = 70.0;
+    private static final double CORNER_PROBE_METERS = 20.0;
+    private static final double TANGENT_PROBE_METERS = 5.0;
+    private static final double CORNER_GAIN = 0.30;
+    private static final double CORNER_RATIO_MAX = 0.65;
+    private static final double JITTER_RATIO = 0.06;
+    private static final double WANDER_BLEND_FRACTION = 0.10;
+    private static final double WANDER_BLEND_METERS = 15.0;
     private static final int MAX_GEOMETRY_POINTS = 120000;
     private static final int MAX_OFFSET_POINTS = 120000;
+    private final BaseRoute base;
+    private final boolean closed;
+    private final int deviationAmplitude;
+    private final int seed;
+    private final int slowCycles;
+    private final int midCycles;
+    private final int fineCycles;
+    private final int jitterLattices;
+    private final double wanderBlend;
     private final double[][] points;
     private final double[] cumulative;
     private final double length;
@@ -58,19 +77,23 @@ public final class RouteEngine {
 
     public RouteEngine(double[][] input, boolean closed) { this(input, closed, 0, false); }
 
-    /** Builds rounded turns and a low-amplitude, smooth lateral path offset. */
+    /** Builds rounded turns; the human-like lateral deviation is applied at run time. */
     public RouteEngine(double[][] input, boolean closed, int routeOffsetMeters) {
         this(input, closed, routeOffsetMeters, false);
     }
 
-    /** Uses already-effective geometry without applying another round or offset. */
+    /** Uses already-effective geometry (no re-rounding); deviation still applies at run time. */
+    public static RouteEngine fromEffective(double[][] input, boolean closed, int routeOffsetMeters) {
+        return new RouteEngine(input, closed, routeOffsetMeters, true);
+    }
+
     public static RouteEngine fromEffective(double[][] input, boolean closed) {
-        return new RouteEngine(input, closed, 0, true);
+        return fromEffective(input, closed, 0);
     }
 
     private RouteEngine(double[][] input, boolean closed, int routeOffsetMeters, boolean effective) {
         if (input == null || input.length < 2 || input.length > 5000) throw new IllegalArgumentException("路线需要 2 至 5000 个点");
-        if (routeOffsetMeters < 0 || routeOffsetMeters > 5) throw new IllegalArgumentException("路线偏移需在 0 至 5 米之间");
+        if (routeOffsetMeters < 0 || routeOffsetMeters > 10) throw new IllegalArgumentException("路线偏移需在 0 至 10 米之间");
         List<double[]> list = new ArrayList<double[]>();
         for (double[] p : input) {
             if (p == null || p.length != 2 || !Double.isFinite(p[0]) || !Double.isFinite(p[1]) || Math.abs(p[0]) > 85 || Math.abs(p[1]) > 180) {
@@ -85,17 +108,55 @@ public final class RouteEngine {
         double inputLength = cumulative(original)[original.length - 1];
         if (!Double.isFinite(inputLength) || inputLength <= 0 || inputLength > 200000) throw new IllegalArgumentException("单圈路线应小于或等于 200 公里");
         if (effective) {
+            base = new BaseRoute(original);
             points = original;
             cumulative = cumulative(points);
             length = cumulative[cumulative.length - 1];
-            return;
+        } else {
+            double[][] smoothed = smoothPath(roundCorners(original, closed), closed);
+            base = new BaseRoute(smoothed);
+            if (!Double.isFinite(base.length) || base.length <= 0 || base.length > 200000) throw new IllegalArgumentException("单圈路线应小于或等于 200 公里");
+            points = base.points;
+            cumulative = base.cumulative;
+            length = base.length;
         }
-        BaseRoute base = new BaseRoute(roundCorners(original, closed));
-        if (!Double.isFinite(base.length) || base.length <= 0 || base.length > 200000) throw new IllegalArgumentException("单圈路线应小于或等于 200 公里");
-        points = routeOffsetMeters == 0 ? base.points : applyOffset(base, routeOffsetMeters, closed);
-        cumulative = cumulative(points);
-        length = cumulative[cumulative.length - 1];
-        if (!Double.isFinite(length) || length <= 0 || length > 200000) throw new IllegalArgumentException("修整后的单圈路线应小于或等于 200 公里");
+        deviationAmplitude = routeOffsetMeters;
+        this.closed = closed;
+        seed = routeSeed(original, closed, length);
+        slowCycles = Math.max(1, (int) Math.round(length / WANDER_PERIOD_SLOW));
+        midCycles = Math.max(1, (int) Math.round(length / WANDER_PERIOD_MID));
+        fineCycles = Math.max(1, (int) Math.round(length / WANDER_PERIOD_FINE));
+        jitterLattices = Math.max(2, (int) Math.round(length / 40.0));
+        wanderBlend = closed ? Math.min(WANDER_BLEND_FRACTION, WANDER_BLEND_METERS / Math.max(1.0, length)) : 1.0;
+    }
+
+    private Double deviationLengthFactor;
+
+    /**
+     * How much longer the run-time deviated path is than the drawn route.
+     * Receivers measure distance from the positions they get, so pacing is
+     * divided by this factor: the run then takes proportionally longer and the
+     * receiver reports the configured pace instead of a visibly faster one.
+     */
+    public double deviationLengthFactor() {
+        if (deviationLengthFactor != null) return deviationLengthFactor;
+        if (deviationAmplitude <= 0 || length <= 0) { deviationLengthFactor = 1.0; return 1.0; }
+        // Sample as densely as a receiver does (~0.5 m between updates), otherwise the
+        // chord sum hides the short-wavelength part of the deviation.
+        int steps = Math.max(32, Math.min(20000, (int) Math.ceil(length / 0.5)));
+        double measured = 0;
+        double[] previous = null;
+        for (int i = 0; i <= steps; i++) {
+            double along = length * i / steps;
+            Sample sample = sampleDeviated(along, 0);
+            double[] current = new double[]{sample.latitude, sample.longitude};
+            if (previous != null) measured += distanceMeters(previous[0], previous[1], current[0], current[1]);
+            previous = current;
+        }
+        double factor = measured > 0 ? measured / length : 1.0;
+        if (!Double.isFinite(factor) || factor < 1.0 || factor > 1.6) factor = 1.0;
+        deviationLengthFactor = factor;
+        return factor;
     }
 
     public int pointCount() { return points.length; }
@@ -122,6 +183,72 @@ public final class RouteEngine {
         if (fraction >= 1) return new Sample(b[0], b[1], bearing);
         double[] p = interpolate(a, b, fraction);
         return new Sample(p[0], p[1], bearingDegrees(p[0], p[1], b[0], b[1]));
+    }
+
+    /** Weighted neighbour average; removes the per-waypoint corners before sampling. */
+    private static double[][] smoothPath(double[][] path, boolean closed) {
+        if (path.length < 3) return path;
+        boolean loops = closed && distanceMeters(path[0][0], path[0][1], path[path.length - 1][0], path[path.length - 1][1]) <= 0.0001;
+        int n = loops ? path.length - 1 : path.length;
+        if (n < 3) return path;
+        double[][] current = new double[n][2];
+        for (int i = 0; i < n; i++) current[i] = path[i].clone();
+        for (int pass = 0; pass < 2; pass++) {
+            double[][] next = new double[n][2];
+            for (int i = 0; i < n; i++) {
+                if (!loops && (i == 0 || i == n - 1)) { next[i] = current[i].clone(); continue; }
+                int before = loops ? ((i - 1) % n + n) % n : Math.max(0, i - 1);
+                int after = loops ? (i + 1) % n : Math.min(n - 1, i + 1);
+                double[] target = new double[]{
+                    0.25 * current[before][0] + 0.5 * current[i][0] + 0.25 * current[after][0],
+                    0.25 * current[before][1] + 0.5 * current[i][1] + 0.25 * current[after][1]};
+                double shift = distanceMeters(current[i][0], current[i][1], target[0], target[1]);
+                if (shift <= 1e-9) { next[i] = target; continue; }
+                double weight = 1.0;
+                if (loops) {
+                    double spacing = distanceMeters(current[0][0], current[0][1], current[1][0], current[1][1]);
+                    weight = Math.min(1.0, Math.min(i, n - i) * Math.max(spacing, 1e-6) / 3.0);
+                }
+                double move = Math.min(0.3, shift) * weight;
+                next[i] = move <= 1e-9 ? current[i].clone() : interpolate(current[i], target, move / shift);
+            }
+            current = next;
+        }
+        if (!loops) return current;
+        // Translate the smoothed loop so the requested start stays exactly in place.
+        double deltaLat = path[0][0] - current[0][0], deltaLng = path[0][1] - current[0][1];
+        double[][] out = new double[n + 1][2];
+        for (int i = 0; i < n; i++) out[i] = new double[]{current[i][0] + deltaLat, current[i][1] + deltaLng};
+        out[n] = out[0].clone();
+        return out;
+    }
+
+    /** Uniform arc-length resampling so simulation steps are evenly spaced. */
+    private static double[][] resamplePath(double[][] path, boolean closed, double stepMeters) {
+        if (path.length < 2) return path;
+        List<double[]> out = new ArrayList<double[]>();
+        out.add(path[0].clone());
+        double carry = 0;
+        for (int i = 0; i + 1 < path.length; i++) {
+            double[] a = path[i], b = path[i + 1];
+            double segment = distanceMeters(a[0], a[1], b[0], b[1]);
+            if (!(segment > 1e-6)) continue;
+            double travelled = carry;
+            while (travelled + stepMeters <= segment) {
+                if (out.size() >= MAX_GEOMETRY_POINTS) throw new IllegalArgumentException("平滑后的路线点过多");
+                travelled += stepMeters;
+                out.add(interpolate(a, b, travelled / segment));
+            }
+            carry = Math.max(0, travelled - segment);
+        }
+        double[] last = path[path.length - 1];
+        double[] tail = out.get(out.size() - 1);
+        if (distanceMeters(tail[0], tail[1], last[0], last[1]) > 1e-6) out.add(last.clone());
+        if (closed && out.size() > 2) {
+            while (out.size() > 3 && distanceMeters(out.get(out.size() - 1)[0], out.get(out.size() - 1)[1], path[0][0], path[0][1]) < stepMeters * 0.5) out.remove(out.size() - 1);
+            out.set(out.size() - 1, path[0].clone());
+        }
+        return out.toArray(new double[0][]);
     }
 
     private static double[][] roundCorners(double[][] source, boolean closed) {
@@ -276,40 +403,187 @@ public final class RouteEngine {
         }
     }
 
-    private static double[][] applyOffset(BaseRoute base, int amplitudeMeters, boolean closed) {
-        int steps = Math.max(1, (int)Math.ceil(base.length / PATH_SAMPLE_METERS));
-        long estimated = (long)steps + 1L + base.points.length;
-        if (estimated > MAX_OFFSET_POINTS) throw new IllegalArgumentException("偏移后的路线点过多");
-        List<double[]> out = new ArrayList<double[]>((int)Math.min(MAX_OFFSET_POINTS, estimated));
-        int cycles = Math.max(1, (int)Math.round(base.length / 75.0));
-        int vertex = 0;
-        for (int i = 0; i <= steps; i++) {
-            double along = base.length * i / steps;
-            while (vertex < base.points.length && base.cumulative[vertex] <= along + 1e-7) {
-                appendOffsetSample(out, base, base.cumulative[vertex], amplitudeMeters, closed, cycles);
-                vertex++;
-            }
-            appendOffsetSample(out, base, along, amplitudeMeters, closed, cycles);
-        }
-        while (vertex < base.points.length) {
-            appendOffsetSample(out, base, base.cumulative[vertex], amplitudeMeters, closed, cycles);
-            vertex++;
-        }
-        double[][] result = removeAdjacentDuplicates(out);
-        if (closed && result.length > 1) result[result.length - 1] = result[0].clone();
-        return result;
+    /** FNV-style 32-bit fold over quantized control geometry; deterministic across runs. */
+    private static int routeSeed(double[][] control, boolean closed, double baseLength) {
+        int h = 0x811C9DC5;
+        h = mixSeed(h, quantize(control[0][0]));
+        h = mixSeed(h, quantize(control[0][1]));
+        h = mixSeed(h, quantize(control[control.length - 1][0]));
+        h = mixSeed(h, quantize(control[control.length - 1][1]));
+        h = mixSeed(h, (int) Math.round(baseLength * 100.0));
+        h = mixSeed(h, closed ? 1 : 0);
+        h = mixSeed(h, control.length);
+        return h;
     }
 
-    private static void appendOffsetSample(List<double[]> out, BaseRoute base, double along, int amplitudeMeters, boolean closed, int cycles) {
-        if (out.size() >= MAX_OFFSET_POINTS) throw new IllegalArgumentException("偏移后的路线点过多");
-        Sample center = base.sample(along);
-        double x = base.length <= 0 ? 0 : along / base.length;
-        double wave = 0.65 * Math.sin(2 * Math.PI * cycles * x)
-            + 0.25 * Math.sin(4 * Math.PI * cycles * x)
-            + 0.10 * Math.sin(6 * Math.PI * cycles * x);
-        if (!closed) { double envelope = Math.sin(Math.PI * x); wave *= envelope * envelope; }
-        double offset = amplitudeMeters * wave;
-        out.add(offsetCoordinate(center.latitude, center.longitude, center.bearing - 90.0, offset));
+    private static int quantize(double value) { return (int) Math.round(value * 100000.0); }
+
+    private static int mixSeed(int h, int value) { return (h ^ value) * 0x01000193; }
+
+    /** Deterministic 32-bit integer lattice noise in [-1, 1]; mirrored by the JS display layer. */
+    private static double latticeNoise(int index, int seed) {
+        int v = index * 0x9E3779B1 ^ seed;
+        v ^= v >>> 16;
+        v *= 0x85EBCA6B;
+        v ^= v >>> 13;
+        v *= 0xC2B2AE35;
+        v ^= v >>> 16;
+        return (v & 0x7FFFFFFF) / (double) 0x7FFFFFFF * 2.0 - 1.0;
+    }
+
+    private static double probeAlong(double length, double along, boolean closed) {
+        if (closed) {
+            double wrapped = along % length;
+            return wrapped < 0 ? wrapped + length : wrapped;
+        }
+        return Math.max(0.0, Math.min(length, along));
+    }
+
+    /**
+     * Racing-line pull toward the inside of the local turn, in units of the configured
+     * amplitude. Positive lateral offset means left of travel, so a right turn (positive
+     * signed turn rate) yields a negative ratio (right/inside side). Turns sharper than
+     * 90 degrees within the probe window — 180-degree out-and-back turnarounds — fade
+     * the pull to zero so the apex keeps its geometric meaning.
+     */
+    private static double cornerRatioAt(BaseRoute base, double along, boolean closed, Sample center) {
+        Sample previous = base.sample(probeAlong(base.length, along - CORNER_PROBE_METERS, closed));
+        Sample next = base.sample(probeAlong(base.length, along + CORNER_PROBE_METERS, closed));
+        double incoming = distanceMeters(previous.latitude, previous.longitude, center.latitude, center.longitude);
+        double outgoing = distanceMeters(center.latitude, center.longitude, next.latitude, next.longitude);
+        if (incoming < 1e-6 || outgoing < 1e-6) return 0.0;
+        double inBearing = bearingDegrees(previous.latitude, previous.longitude, center.latitude, center.longitude);
+        double outBearing = bearingDegrees(center.latitude, center.longitude, next.latitude, next.longitude);
+        double turnRate = signedDegrees(outBearing - inBearing) / (2.0 * CORNER_PROBE_METERS);
+        double ratio = clamp(-turnRate * CORNER_GAIN, -CORNER_RATIO_MAX, CORNER_RATIO_MAX);
+        double magnitude = Math.abs(signedDegrees(outBearing - inBearing));
+        double softening = magnitude <= 90.0 ? 1.0 : magnitude >= 150.0 ? 0.0 : (150.0 - magnitude) / 60.0;
+        return ratio * softening;
+    }
+
+    /** Smooth value noise along the route, periodic for closed loops so the seam stays continuous. */
+    private static double jitterAt(double x, int lattices, int seedJitter, double envelope) {
+        if (envelope <= 0.0) return 0.0;
+        double s = x * lattices;
+        int k = (int) Math.floor(s);
+        double fraction = s - k;
+        int lattice = ((k % lattices) + lattices) % lattices;
+        int next = (lattice + 1) % lattices;
+        double a = latticeNoise(lattice, seedJitter);
+        double b = latticeNoise(next, seedJitter);
+        return (a + (b - a) * (fraction * fraction * (3.0 - 2.0 * fraction))) * envelope;
+    }
+
+    private static int mixLap(long lap) { return (int) ((lap + 1L) * 0x9E3779B1L); }
+
+    /**
+     * Samples the route with the human-like lateral deviation applied at run time.
+     * The multi-scale wander phases are reseeded per lap, so each lap follows a
+     * different line; the first 10% of a closed lap blends the previous lap's
+     * phases smoothly so the position never jumps at the seam. The racing-line
+     * corner cut and the fine jitter are identical every lap, keeping the corner
+     * behavior geometrically consistent while the overall line still drifts.
+     */
+    private static final double MAX_LATERAL_SLOPE = 0.15;
+    private final java.util.Map<Long, double[]> lateralProfiles = new java.util.HashMap<Long, double[]>();
+
+    /**
+     * Band-limited lateral offset for one lap: the raw terms can swing sideways faster
+     * than the runner moves forward, which the receiver draws as a blunt corner (or
+     * even a hairpin). The profile is also capped by the local curvature radius and
+     * smoothed until its slope stays below MAX_LATERAL_SLOPE.
+     */
+    private double[] lateralProfile(long lapIndex) {
+        double[] cached = lateralProfiles.get(lapIndex);
+        if (cached != null) return cached;
+        int count = Math.max(16, (int) Math.round(length / 0.5));
+        double ds = length / count;
+        double[] values = new double[count + 1];
+        int seedCurrent = seed ^ mixLap(lapIndex), seedPrevious = seed ^ mixLap(Math.max(0L, lapIndex - 1L));
+        for (int i = 0; i <= count; i++) {
+            double along = ds * i;
+            double x = length <= 0 ? 0 : Math.max(0, Math.min(1, along / length));
+            double envelope = closed ? 1.0 : Math.sin(Math.PI * x) * Math.sin(Math.PI * x);
+            double phaseSlow, phaseMid, phaseFine;
+            if (lapIndex == 0L || !closed || x >= wanderBlend) {
+                phaseSlow = latticeNoise(11, seedCurrent) * Math.PI;
+                phaseMid = latticeNoise(23, seedCurrent) * Math.PI;
+                phaseFine = latticeNoise(37, seedCurrent) * Math.PI;
+            } else {
+                double t = x / wanderBlend, smooth = t * t * (3.0 - 2.0 * t);
+                phaseSlow = (latticeNoise(11, seedPrevious) * (1 - smooth) + latticeNoise(11, seedCurrent) * smooth) * Math.PI;
+                phaseMid = (latticeNoise(23, seedPrevious) * (1 - smooth) + latticeNoise(23, seedCurrent) * smooth) * Math.PI;
+                phaseFine = (latticeNoise(37, seedPrevious) * (1 - smooth) + latticeNoise(37, seedCurrent) * smooth) * Math.PI;
+            }
+            double wave = (0.50 * Math.sin(2.0 * Math.PI * slowCycles * x + phaseSlow)
+                + 0.35 * Math.sin(2.0 * Math.PI * midCycles * x + phaseMid)
+                + 0.15 * Math.sin(2.0 * Math.PI * fineCycles * x + phaseFine)) * envelope;
+            double corner = cornerRatioAt(base, along, closed, base.sample(along));
+            double jitter = jitterAt(x, jitterLattices, seed ^ 0x68BC21EB, envelope);
+            Sample behind = base.sample(probeAlong(length, along - 2.0, closed));
+            Sample centre = base.sample(along);
+            Sample ahead = base.sample(probeAlong(length, along + 2.0, closed));
+            double turnRadians = Math.abs(signedDegrees(
+                bearingDegrees(centre.latitude, centre.longitude, ahead.latitude, ahead.longitude)
+                - bearingDegrees(behind.latitude, behind.longitude, centre.latitude, centre.longitude))) * Math.PI / 180.0 / 2.0;
+            double cap = turnRadians > 1e-4 ? Math.min(deviationAmplitude, 0.35 / turnRadians) : deviationAmplitude;
+            double raw = deviationAmplitude * wave + deviationAmplitude * corner + JITTER_RATIO * deviationAmplitude * jitter;
+            values[i] = Math.max(-cap, Math.min(cap, raw));
+        }
+        double limit = MAX_LATERAL_SLOPE * ds;
+        for (int pass = 0; pass < 64; pass++) {
+            double worst = 0;
+            for (int i = 1; i <= count; i++) worst = Math.max(worst, Math.abs(values[i] - values[i - 1]));
+            if (worst <= limit) break;
+            double[] smoothed = new double[count + 1];
+            for (int i = 0; i <= count; i++) {
+                if (!closed && (i == 0 || i == count)) { smoothed[i] = values[i]; continue; }
+                double before = values[i == 0 ? count - 1 : i - 1];
+                double after = values[i == count ? 1 : i + 1];
+                smoothed[i] = 0.25 * before + 0.5 * values[i] + 0.25 * after;
+            }
+            if (closed) smoothed[count] = smoothed[0];
+            values = smoothed;
+        }
+        lateralProfiles.put(lapIndex, values);
+        // Keep only the neighboring lap profiles. At the accepted 200 km route
+        // limit a profile has ~400k doubles, so an unbounded per-lap cache could
+        // retain hundreds of megabytes over a 100-lap session.
+        java.util.Iterator<Long> keys = lateralProfiles.keySet().iterator();
+        while (keys.hasNext()) {
+            long cachedLap = keys.next().longValue();
+            if (cachedLap < lapIndex - 1L || cachedLap > lapIndex + 1L) keys.remove();
+        }
+        return values;
+    }
+
+    private double lateralAt(double meters, long lapIndex) {
+        double[] values = lateralProfile(lapIndex);
+        int count = values.length - 1;
+        double ds = length / count;
+        double along = meters;
+        if (closed) { along = along % length; if (along < 0) along += length; }
+        along = Math.max(0, Math.min(length, along));
+        double position = Math.min(count - 1e-9, along / ds);
+        int index = (int) Math.floor(position);
+        double fraction = position - index;
+        return values[index] + (values[index + 1] - values[index]) * fraction;
+    }
+
+    int cachedLateralProfileCount() { return lateralProfiles.size(); }
+
+    public Sample sampleDeviated(double meters, long lapIndex) {
+        if (!Double.isFinite(meters)) throw new IllegalArgumentException("路线距离必须为有限数值");
+        Sample center = sample(meters);
+        if (deviationAmplitude <= 0 || base == null) return center;
+        double along = Math.max(0.0, Math.min(length, meters));
+        double lateral = lateralAt(along, Math.max(0L, lapIndex));
+        if (Math.abs(lateral) < 1e-9) return center;
+        Sample tangentBack = base.sample(probeAlong(length, along - TANGENT_PROBE_METERS, closed));
+        Sample tangentAhead = base.sample(probeAlong(length, along + TANGENT_PROBE_METERS, closed));
+        double tangent = bearingDegrees(tangentBack.latitude, tangentBack.longitude, tangentAhead.latitude, tangentAhead.longitude);
+        double[] moved = offsetCoordinate(center.latitude, center.longitude, tangent - 90.0, lateral);
+        return new Sample(moved[0], moved[1], center.bearing);
     }
 
     private static double[][] removeAdjacentDuplicates(List<double[]> source) {

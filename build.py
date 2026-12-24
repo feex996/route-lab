@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import zipfile
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent
 SDK = Path(os.environ.get('ROUTE_LAB_SDK', str(ROOT.parent / '.android-port-tools')))
@@ -61,7 +62,11 @@ def main():
             '-storepass', 'route-lab-local', '-keypass', 'route-lab-local', '-alias', 'route-lab',
             '-dname', 'CN=Route Lab Local Build', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000')
         keystore.chmod(0o600)
-    output = BUILD / 'outputs' / 'route-lab-1.0.6.apk'
+    manifest = ET.parse(ROOT / 'app' / 'AndroidManifest.xml').getroot()
+    version = manifest.attrib['{http://schemas.android.com/apk/res/android}versionName']
+    if not version or any(c not in '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-_' for c in version):
+        raise SystemExit('Unsafe versionName in AndroidManifest.xml')
+    output = BUILD / 'outputs' / ('route-lab-' + version + '.apk')
     run('apksigner', 'sign', '--ks', keystore, '--ks-key-alias', 'route-lab',
         '--ks-pass', 'pass:route-lab-local', '--key-pass', 'pass:route-lab-local',
         '--out', output, BUILD / 'aligned.apk')

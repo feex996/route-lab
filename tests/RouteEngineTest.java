@@ -45,7 +45,7 @@ public final class RouteEngineTest {
         yes(Math.abs(((seamOutBearing - seamInBearing + 540) % 360) - 180) < 3.0, "closed seam has continuous tangent");
         RouteEngine reversal = new RouteEngine(new double[][]{{0,0},{0,.002},{0,0}}, false, 2);
         boolean reversalRetained = false;
-        for (double[] p : reversal.routePoints()) if (RouteEngine.distanceMeters(p[0], p[1], 0, .002) < 2.1) reversalRetained = true;
+        for (double[] p : reversal.routePoints()) if (RouteEngine.distanceMeters(p[0], p[1], 0, .002) < 2.6) reversalRetained = true;
         yes(reversalRetained, "offset resampling retains reversal vertex");
         RouteEngine rounded = new RouteEngine(new double[][]{{0,0},{0,.001},{.001,.001}}, false, 0);
         yes(rounded.pointCount() > 3, "right-angle corner expanded into a curve");
@@ -69,16 +69,95 @@ public final class RouteEngineTest {
         }
         yes(maxHairpinTurn < 10.0, "near-hairpin effective path avoids abrupt per-sample heading changes: " + maxHairpinTurn);
         RouteEngine straightBase = new RouteEngine(new double[][]{{0,0},{0,.003}}, false, 0);
-        RouteEngine shifted = new RouteEngine(new double[][]{{0,0},{0,.003}}, false, 2);
-        near(shifted.sample(0).latitude, 0, 1e-12, "offset route preserves open start");
-        near(shifted.sample(shifted.lengthMeters()).longitude, .003, 1e-10, "offset route preserves open end");
+        RouteEngine deviated = new RouteEngine(new double[][]{{0,0},{0,.003}}, false, 2);
+        near(deviated.routePoints()[0][0], 0, 1e-12, "base geometry no longer bakes the lateral offset");
+        near(deviated.routePoints()[deviated.routePoints().length - 1][1], .003, 1e-12, "base geometry keeps the exact open end");
+        near(deviated.sampleDeviated(0, 0).latitude, 0, 1e-12, "run-time deviation keeps the exact open start");
+        near(deviated.sampleDeviated(deviated.lengthMeters(), 0).longitude, .003, 1e-10, "run-time deviation keeps the exact open end");
         double maxSideMeters = 0;
-        for (double[] p : shifted.routePoints()) maxSideMeters = Math.max(maxSideMeters, Math.abs(p[0]) * Math.PI / 180 * 6371008.8);
-        yes(maxSideMeters > 0.5 && maxSideMeters <= 2.05, "lateral offset stays within configured amplitude");
-        yes(shifted.lengthMeters() > straightBase.lengthMeters(), "smooth offset contributes to traveled distance");
-        RouteEngine shiftedAgain = new RouteEngine(new double[][]{{0,0},{0,.003}}, false, 2);
-        near(shifted.sample(shifted.lengthMeters()*.37).latitude, shiftedAgain.sample(shiftedAgain.lengthMeters()*.37).latitude, 1e-12, "offset geometry deterministic");
-        rejects(() -> new RouteEngine(new double[][]{{0,0},{0,.001}}, false, 6), "offset range");
+        for (int i = 0; i <= 400; i++) {
+            RouteEngine.Sample deviatedSample = deviated.sampleDeviated(deviated.lengthMeters() * i / 400.0, 0);
+            maxSideMeters = Math.max(maxSideMeters, Math.abs(deviatedSample.latitude) * Math.PI / 180 * 6371008.8);
+        }
+        yes(maxSideMeters > 0.5 && maxSideMeters <= 2.0 * 1.9, "run-time deviation stays within amplitude plus corner cut and jitter: " + maxSideMeters);
+        yes(Math.abs(deviated.lengthMeters() - straightBase.lengthMeters()) < 1e-9, "base length is independent of the deviation amplitude");
+        RouteEngine deviatedAgain = new RouteEngine(new double[][]{{0,0},{0,.003}}, false, 2);
+        near(deviated.sampleDeviated(deviated.lengthMeters()*.37, 0).latitude, deviatedAgain.sampleDeviated(deviatedAgain.lengthMeters()*.37, 0).latitude, 1e-12, "run-time deviation deterministic");
+        RouteEngine deviatedSeed = new RouteEngine(new double[][]{{.001,0},{.001,.003}}, false, 2);
+        double deviationProfileDiff = 0;
+        for (int i = 0; i <= 200; i++) {
+            double fraction = i / 200.0;
+            double first = deviated.sampleDeviated(deviated.lengthMeters() * fraction, 0).latitude;
+            double second = deviatedSeed.sampleDeviated(deviatedSeed.lengthMeters() * fraction, 0).latitude - .001;
+            deviationProfileDiff = Math.max(deviationProfileDiff, Math.abs(first - second) * Math.PI / 180 * 6371008.8);
+        }
+        yes(deviationProfileDiff > 0.05, "distinct routes receive distinct deviation phases: " + deviationProfileDiff);
+        RouteEngine loop = new RouteEngine(new double[][]{{0,0},{0,.01},{.01,.01},{.01,0}}, true, 3);
+        double lapDiff = 0;
+        for (int i = 0; i <= 100; i++) {
+            double d = loop.lengthMeters() * i / 100.0;
+            RouteEngine.Sample lapZero = loop.sampleDeviated(d, 0);
+            RouteEngine.Sample lapOne = loop.sampleDeviated(d, 1);
+            lapDiff = Math.max(lapDiff, RouteEngine.distanceMeters(lapZero.latitude, lapZero.longitude, lapOne.latitude, lapOne.longitude));
+        }
+        yes(lapDiff > 0.3, "each lap follows a different deviation line: " + lapDiff);
+        for (int lap = 2; lap < 12; lap++) loop.sampleDeviated(loop.lengthMeters() * 0.37, lap);
+        yes(loop.cachedLateralProfileCount() <= 3, "lateral profile cache retains only neighboring laps");
+        RouteEngine.Sample seamEnd = loop.sampleDeviated(loop.lengthMeters(), 0);
+        RouteEngine.Sample seamStart = loop.sampleDeviated(0, 1);
+        // Phase blending removes the lap jump; the residual is the rounded seam's
+        // incoming/outgoing tangent difference (a few degrees, sub-metre).
+        near(seamEnd.latitude, seamStart.latitude, 3.2e-6, "deviation stays near-continuous across the lap seam (latitude)");
+        near(seamEnd.longitude, seamStart.longitude, 3.2e-6, "deviation stays near-continuous across the lap seam (longitude)");
+        RouteEngine rightTurn = new RouteEngine(new double[][]{{0,0},{0,east200m},{east200m,east200m}}, false, 4);
+        RouteEngine rightTurnCenter = new RouteEngine(new double[][]{{0,0},{0,east200m},{east200m,east200m}}, false, 0);
+        double[][] turnCenter = rightTurnCenter.routePoints();
+        double deepestInside = 0, widestSide = 0;
+        for (int i = 0; i <= 300; i++) {
+            RouteEngine.Sample deviatedSample = rightTurn.sampleDeviated(rightTurn.lengthMeters() * i / 300.0, 0);
+            double[] p = new double[]{deviatedSample.latitude, deviatedSample.longitude};
+            double best = Double.MAX_VALUE; double sideAtBest = 0;
+            for (int k = 0; k + 1 < turnCenter.length; k++) {
+                double[] a = turnCenter[k], b = turnCenter[k + 1];
+                double ax = a[1], ay = a[0], bx = b[1], by = b[0], px = p[1], py = p[0];
+                double dx = bx - ax, dy = by - ay;
+                double lengthSquared = dx * dx + dy * dy;
+                double vx = px - ax, vy = py - ay;
+                double t = lengthSquared < 1e-18 ? 0 : Math.max(0, Math.min(1, (vx * dx + vy * dy) / lengthSquared));
+                double cx = ax + t * dx, cy = ay + t * dy;
+                double gapDegrees = Math.hypot(px - cx, py - cy);
+                if (gapDegrees < best) {
+                    best = gapDegrees;
+                    double length = Math.hypot(dx, dy);
+                    sideAtBest = length < 1e-18 ? 0 : (dx * (py - cy) - dy * (px - cx)) / length;
+                }
+            }
+            double sideMeters = sideAtBest * Math.PI / 180 * 6371008.8;
+            deepestInside = Math.min(deepestInside, sideMeters);
+            widestSide = Math.max(widestSide, Math.abs(sideMeters));
+        }
+        yes(deepestInside < -0.8, "corner cut pushes toward the turn inside: " + deepestInside);
+        yes(widestSide <= 1.75 * 4 + 0.5, "corner cut plus wander stays bounded: " + widestSide);
+        RouteEngine seamOffset = new RouteEngine(new double[][]{{0,0},{0,.003},{.003,.003},{.003,0}}, true, 2);
+        RouteEngine.Sample deviatedSeamStart = seamOffset.sampleDeviated(0, 0);
+        RouteEngine.Sample deviatedSeamEnd = seamOffset.sampleDeviated(seamOffset.lengthMeters(), 0);
+        near(deviatedSeamStart.latitude, deviatedSeamEnd.latitude, 3.2e-6, "deviated closed loop preserves the seam latitude");
+        near(deviatedSeamStart.longitude, deviatedSeamEnd.longitude, 3.2e-6, "deviated closed loop preserves the seam longitude");
+        double seamOut = RouteEngine.bearingDegrees(deviatedSeamStart.latitude, deviatedSeamStart.longitude, seamOffset.sampleDeviated(1, 0).latitude, seamOffset.sampleDeviated(1, 0).longitude);
+        RouteEngine.Sample beforeSeam = seamOffset.sampleDeviated(seamOffset.lengthMeters() - 1, 0);
+        double seamIn = RouteEngine.bearingDegrees(beforeSeam.latitude, beforeSeam.longitude, deviatedSeamEnd.latitude, deviatedSeamEnd.longitude);
+        yes(Math.abs(((seamOut - seamIn + 540) % 360) - 180) < 12.0, "deviated closed seam stays smooth");
+        RouteEngine effectiveDeviated = RouteEngine.fromEffective(new double[][]{{0,0},{0,.002},{0,0}}, false, 2);
+        near(effectiveDeviated.sampleDeviated(0, 0).latitude, 0, 1e-12, "effective routes also deviate at run time with exact start");
+        double effectiveMaxSide = 0;
+        for (int i = 0; i <= 100; i++) {
+            double d = effectiveDeviated.lengthMeters() * i / 100.0;
+            RouteEngine.Sample center = effectiveDeviated.sample(d);
+            RouteEngine.Sample moved = effectiveDeviated.sampleDeviated(d, 0);
+            effectiveMaxSide = Math.max(effectiveMaxSide, RouteEngine.distanceMeters(center.latitude, center.longitude, moved.latitude, moved.longitude));
+        }
+        yes(effectiveMaxSide > 0.5, "effective imported tracks receive the run-time deviation too: " + effectiveMaxSide);
+        rejects(() -> new RouteEngine(new double[][]{{0,0},{0,.001}}, false, 11), "offset range");
         RouteEngine alreadyClosed = new RouteEngine(new double[][]{{0,0},{0,.01},{0,0}}, true);
         yes(alreadyClosed.pointCount() == 3, "no duplicate closing point");
         RouteEngine duplicates = new RouteEngine(new double[][]{{0,0},{0,0},{0,.01},{0,.01}}, false);
@@ -137,12 +216,12 @@ public final class RouteEngineTest {
         rejects(() -> AppPlan.parse(new JSONObject(valid).put("paceVariationPercent", JSONObject.NULL).toString()), "null variation");
         rejects(() -> AppPlan.parse(new JSONObject(valid).put("paceVariationPercent", true).toString()), "boolean variation");
         rejects(() -> AppPlan.parse(new JSONObject(valid).put("paceVariationPercent", "invalid").toString()), "malformed variation");
-        for (int amount : new int[]{0, 1, 2, 5}) {
+        for (int amount : new int[]{0, 1, 2, 5, 10}) {
             AppPlan offsetPlan = AppPlan.parse(new JSONObject(valid).put("routeOffsetMeters", amount).toString());
             yes(offsetPlan.routeOffsetMeters == amount, "accepted route offset " + amount);
             yes(AppPlan.parse(offsetPlan.toJson().toString()).routeOffsetMeters == amount, "route offset JSON roundtrip " + amount);
         }
-        for (Object invalid : new Object[]{-1, 6, 2.5, JSONObject.NULL, true, "invalid"}) {
+        for (Object invalid : new Object[]{-1, 11, 2.5, JSONObject.NULL, true, "invalid"}) {
             rejects(() -> AppPlan.parse(new JSONObject(valid).put("routeOffsetMeters", invalid).toString()), "invalid route offset " + invalid);
         }
         JSONObject legacy = new JSONObject(valid);

@@ -9,6 +9,42 @@ const html = fs.readFileSync(path.join(root, 'app/assets/index.html'), 'utf8');
 const js = fs.readFileSync(path.join(root, 'app/assets/app.js'), 'utf8');
 let checks = 0;
 const check = (value, label) => { checks++; assert.ok(value, label); };
+// Independent GCJ-02 oracle, transcribed separately from the official eviltransform
+// python implementation (earthR 6378137; lat second term sin(y/3*pi)). Deliberately
+// not imported from app.js so transcription mistakes surface as test failures.
+const GCJ_EARTH_R = 6378137, GCJ_EE = 0.00669342162296594323;
+const geoOutOfChina = (lat, lng) => !(lng >= 72.004 && lng <= 137.8347 && lat >= 0.8293 && lat <= 55.8271);
+function geoTrig(x, y) {
+  const xPi = x * Math.PI, yPi = y * Math.PI;
+  const shared = 20 * Math.sin(6 * xPi) + 20 * Math.sin(2 * xPi);
+  const lat = shared + 20 * Math.sin(yPi) + 40 * Math.sin(yPi / 3) + 160 * Math.sin(yPi / 12) + 320 * Math.sin(yPi / 30);
+  const lng = shared + 20 * Math.sin(xPi) + 40 * Math.sin(xPi / 3) + 150 * Math.sin(xPi / 12) + 300 * Math.sin(xPi / 30);
+  return [lat * 2 / 3, lng * 2 / 3];
+}
+function geoOffset(lat, lng) {
+  const x = lng - 105, y = lat - 35, trig = geoTrig(x, y), xy = x * y, absX = Math.sqrt(Math.abs(x));
+  const rawLat = trig[0] - 100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * xy + 0.2 * absX;
+  const rawLng = trig[1] + 300 + x + 2 * y + 0.1 * x * x + 0.1 * xy + 0.1 * absX;
+  const radLat = lat * Math.PI / 180;
+  let magic = Math.sin(radLat); magic = 1 - GCJ_EE * magic * magic;
+  const sqrtMagic = Math.sqrt(magic);
+  return [(rawLat * 180) / ((GCJ_EARTH_R * (1 - GCJ_EE)) / (magic * sqrtMagic) * Math.PI), (rawLng * 180) / (GCJ_EARTH_R / sqrtMagic * Math.cos(radLat) * Math.PI)];
+}
+const geoWgsToGcj = (lat, lng) => {
+  if (geoOutOfChina(lat, lng)) return [lat, lng];
+  const offset = geoOffset(lat, lng);
+  return [lat + offset[0], lng + offset[1]];
+};
+const geoGcjToWgs = (lat, lng) => {
+  if (geoOutOfChina(lat, lng)) return [lat, lng];
+  let wgsLat = lat, wgsLng = lng;
+  for (let i = 0; i < 4; i++) {
+    const offset = geoOffset(wgsLat, wgsLng);
+    wgsLat = lat - offset[0]; wgsLng = lng - offset[1];
+  }
+  return [wgsLat, wgsLng];
+};
+const nearPoint = (a, b, tol = 1e-9) => Math.abs(a[0] - b[0]) <= tol && Math.abs(a[1] - b[1]) <= tol;
 
 function harness(native = false, initial = {}, immediate = true) {
   const { window, document } = parseHTML(html);
@@ -21,7 +57,7 @@ function harness(native = false, initial = {}, immediate = true) {
     dialog.close = function () { this.open = false; };
   }
   let time = 0, timerId = 0;
-  const timers = new Map(), intervals = [], memory = new Map(), calls = [], blobs = [], fileInputs = [];
+  const timers = new Map(), tileTimers = new Set(), intervals = [], memory = new Map(), calls = [], blobs = [], fileInputs = [];
   const originalCreateElement = document.createElement.bind(document);
   document.createElement = (...args) => {
     const element = originalCreateElement(...args);
@@ -32,6 +68,10 @@ function harness(native = false, initial = {}, immediate = true) {
   if (!native && initial.savedPlan) memory.set('route-lab-plan', JSON.stringify(initial.savedPlan));
   if (!native && initial.savedFixedPosition) memory.set('route-lab-fixed', JSON.stringify(initial.savedFixedPosition));
   if (initial.savedDraft) memory.set('route-lab-draft', JSON.stringify(initial.savedDraft));
+  // Existing scenarios pin the WGS-84 OSM source (identity display) so their
+  // exact-coordinate semantics stay meaningful; GCJ coverage opts in explicitly.
+  if (initial.mapSource === undefined) memory.set('route-lab-mapsource', 'hot');
+  else if (initial.mapSource !== null) memory.set('route-lab-mapsource', String(initial.mapSource));
   const epoch = Date.now();
   const clock = class extends Date { static now() { return epoch + time; } };
   let randomSeed = 123456789;
@@ -59,7 +99,7 @@ function harness(native = false, initial = {}, immediate = true) {
     on(name, cb) { this.events[name] = cb; return this; },
     getCenter() { return this.center; }, fitBounds() { return this; }, removeLayer() { return this; }
   };
-  const tileLayers = [], markers = [], polylinePaths = [];
+  const tileLayers = [], markers = [], polylinePaths = [], polylineLayers = [];
   const latLng = (lat, lng) => ({lat, lng, wrap() { return {lat, lng: ((lng + 540) % 360) - 180}; }});
   const layer = { clearLayers() {}, addTo() { return this; } };
   const L = { map: () => map, control: { zoom: () => ({ addTo(){} }) },
@@ -67,7 +107,12 @@ function harness(native = false, initial = {}, immediate = true) {
       const tile = {url,events:{},addTo(){return this;},on(name,cb){this.events[name]=cb;return this;}};
       tileLayers.push(tile);return tile;
     },
-    layerGroup: () => layer, polyline: path => { polylinePaths.push(path); return {addTo(){return this;}}; },
+    layerGroup: () => layer,
+    polyline: path => {
+      const pl = { path, events: {}, addTo() { return this; }, on(name, cb) { this.events[name] = cb; return this; },
+        setLatLngs(pts) { const at = polylineLayers.indexOf(pl); if (at >= 0) polylinePaths[at] = pts; pl.path = pts; return this; } };
+      polylineLayers.push(pl); polylinePaths.push(path); return pl;
+    },
     marker: (p, options) => {
       const marker = {p, options, events: {}, enabled: true,
         addTo(){return this;}, setLatLng(value){this.p=value;return this;}, bindTooltip(){return this;},
@@ -83,7 +128,7 @@ function harness(native = false, initial = {}, immediate = true) {
     window, document, L, console, Date: clock, Math: seededMath,
     localStorage: { getItem: k => memory.get(k) || null, setItem: (k,v) => memory.set(k,v), removeItem: k => memory.delete(k) },
     performance: { now: () => time },
-    setTimeout: cb => { timers.set(++timerId, cb); return timerId; }, clearTimeout: id => timers.delete(id),
+    setTimeout: (cb, ms) => { const id = ++timerId; timers.set(id, cb); if (ms === 12000) tileTimers.add(id); return id; }, clearTimeout: id => { timers.delete(id); tileTimers.delete(id); },
     setInterval: cb => { intervals.push(cb); return intervals.length; },
     DOMParser: window.DOMParser, Blob, URL: { createObjectURL: blob => { blobs.push(blob); return 'blob:route-lab-test'; }, revokeObjectURL() {} }
   };
@@ -91,7 +136,7 @@ function harness(native = false, initial = {}, immediate = true) {
   const click = id => { if (!byId(id).disabled) byId(id).dispatchEvent(new window.Event('click')); };
   const input = (id,value) => { byId(id).value = String(value); byId(id).dispatchEvent(new window.Event('input')); };
   const tick = ms => { time += ms; intervals.forEach(cb => cb()); };
-  const flush = () => { const pending = [...timers.values()]; timers.clear(); pending.forEach(cb => cb()); };
+  const flush = () => { const pending = [...timers].filter(([id]) => !tileTimers.has(id)); timers.clear(); tileTimers.clear(); pending.forEach(([, cb]) => cb()); };
   const event = data => window.onNativeEvent(data);
   const pick = (lat, lng) => map.events.click({latlng: latLng(lat, lng)});
   const importFile = async (text, size = Buffer.byteLength(text)) => {
@@ -100,7 +145,7 @@ function harness(native = false, initial = {}, immediate = true) {
     element.dispatchEvent(new window.Event('change'));
     await Promise.resolve(); await Promise.resolve();
   };
-  return { window, document, byId, click, input, tick, flush, event, current, calls, memory, map, tileLayers, markers, polylinePaths, pick, blobs, importFile, now: () => clock.now(), geometryMathCalls: () => geometryMathCalls };
+  return { window, document, byId, click, input, tick, flush, event, current, calls, memory, map, tileLayers, markers, polylinePaths, polylineLayers, latLng, pick, blobs, importFile, now: () => clock.now(), geometryMathCalls: () => geometryMathCalls };
 }
 
 const a = harness();
@@ -108,9 +153,9 @@ check(!a.byId('preview-note').hidden, 'browser preview label visible');
 check(a.byId('start').disabled, 'empty route cannot start');
 check(a.map.center.lat === 39.9928, 'default center is documented example');
 a.click('sample');
-check(a.byId('point-count').textContent.includes('24'), 'explicit sample route creates 24 points');
+check(a.byId('point-count').textContent.includes('75'), 'track ring sample creates 75 smooth points');
 check(!a.byId('start').disabled, 'valid sample route can start');
-check(a.byId('map-label').textContent.includes('示例'), 'sample route remains labeled');
+check(a.byId('map-label').textContent.includes('跑道环线'), 'track ring sample remains labeled');
 check(a.byId('route-offset').value === '2', 'route offset defaults to two meters');
 check(a.polylinePaths.at(-1).length > 24, 'rounded sample route draws smoothed corner geometry');
 const mapPathDefault = a.polylinePaths.at(-1).map(p => p.slice());
@@ -118,11 +163,11 @@ a.flush();
 check(JSON.parse(a.memory.get('route-lab-plan')).routeOffsetMeters === 2, 'route offset stored in local plan');
 a.input('route-offset', '5');
 const mapPathFive = a.polylinePaths.at(-1).map(p => p.slice());
-check(JSON.stringify(mapPathFive) !== JSON.stringify(mapPathDefault), 'map polyline changes when slider changes from two to five meters');
-a.input('route-offset', '0');
-const mapPathZero = a.polylinePaths.at(-1).map(p => p.slice());
-check(JSON.stringify(mapPathZero) !== JSON.stringify(mapPathFive), 'map polyline changes when slider disables lateral offset');
-check(JSON.stringify(mapPathZero[0]) === JSON.stringify(mapPathDefault[0]) && JSON.stringify(mapPathZero.at(-1)) === JSON.stringify(mapPathDefault.at(-1)), 'map path retains exact closed endpoints for every offset');
+check(JSON.stringify(mapPathFive) === JSON.stringify(mapPathDefault), 'offset slider no longer reshapes the drawn line; deviation happens at run time');
+const layersBeforeOffsetInput = a.polylineLayers.length;
+a.input('route-offset', '0'); a.flush();
+check(JSON.parse(a.memory.get('route-lab-plan')).routeOffsetMeters === 0, 'slider disables the run-time deviation');
+check(a.polylineLayers.length === layersBeforeOffsetInput, 'offset changes never trigger a geometry redraw');
 a.input('route-offset', '5'); a.flush();
 check(JSON.parse(a.memory.get('route-lab-plan')).routeOffsetMeters === 5, 'route offset slider persists maximum setting');
 a.input('route-offset', '2'); a.flush();
@@ -168,13 +213,13 @@ b.click('sample'); b.click('start');
 check(!b.calls.some(call=>call[0]==='start'), 'missing mock authorization prevents native start');
 check(b.byId('setup-dialog').open, 'missing authorization opens instructions');
 b.current.mockAllowed=true; b.tick(1000); b.click('start');
-check(b.calls.some(call=>call[0]==='start' && call[1].points.length===24 && call[1].routeOffsetMeters===2), 'authorized start sends route and offset plan');
+check(b.calls.some(call=>call[0]==='start' && call[1].points.length===75 && call[1].routeOffsetMeters===2), 'authorized start sends route and offset plan');
 Object.assign(b.current,{running:true,runId:1,latitude:39,longitude:116,totalMeters:500,distanceMeters:100,elapsedSeconds:36}); b.tick(1000);
 check(b.byId('run-distance').textContent==='0.10', 'native progress rendered in kilometers');
 check(b.byId('progress').value===0.2, 'native progress ratio rendered');
 check(b.byId('clear').disabled, 'native run locks destructive editing');
 b.event({type:'routeImported',points:[[0,0],[0,.001]]});
-check(b.byId('point-count').textContent.includes('24'), 'route import blocked during native run');
+check(b.byId('point-count').textContent.includes('75'), 'route import blocked during native run');
 b.click('pause'); b.click('stop');
 check(b.calls.some(call=>call[0]==='pause') && b.calls.some(call=>call[0]==='stop'), 'native pause and stop delegated');
 Object.assign(b.current,{running:false,runId:1}); b.tick(1000); b.click('clear');
@@ -211,9 +256,9 @@ Object.assign(maps.current,{running:true,runId:4,latitude:33,longitude:119,dista
 check(maps.byId('real-coordinates').textContent.includes('32.123456'), 'mock coordinates never overwrite real position readout');
 check(maps.byId('location-status').textContent.includes('上次真实'), 'real position age remains clearly labeled during simulation');
 const offline = harness();
-for (let i=0; i<3; i++) { const tile = offline.tileLayers[i]; tile.events.tileerror();tile.events.tileerror(); }
+for (let i=0; i<5; i++) { const tile = offline.tileLayers[i]; tile.events.tileerror();tile.events.tileerror(); }
 check(offline.byId('tile-status').textContent.includes('失败'), 'complete network failure shown explicitly');
-check(offline.tileLayers.length === 3, 'automatic failure chain bounded');
+check(offline.tileLayers.filter(t => !t.url.includes('/tiles/amaprd/') && !/webst01\.is\.autonavi\.com\/appmaptile\?style=8/.test(t.url)).length === 5, 'automatic failure chain bounded');
 const ids = [...a.document.querySelectorAll('[id]')].map(n=>n.id);
 check(new Set(ids).size===ids.length, 'HTML IDs unique');
 for (const node of a.document.querySelectorAll('script[src],link[href]')) {
@@ -298,7 +343,8 @@ for(let i=0;i<40;i++) {
   check(!!match, 'moving preview has instantaneous pace');
   const pace = Number(match[1])*60+Number(match[2]); minPace=Math.min(minPace,pace);maxPace=Math.max(maxPace,pace);
 }
-check(minPace >= Math.floor(360*.92) && maxPace <= Math.ceil(360*1.08), 'preview pace stays inside selected pace bounds');
+check(minPace >= Math.floor(360/1.16) && maxPace <= Math.ceil(360/0.84), 'preview pace stays inside the biased variation band');
+check(planned.startsWith('\u2248'), 'varied plan labels its duration as approximate');
 check(maxPace-minPace > 5, 'preview is visibly nonuniform');
 varying.click('pause');
 const pausedDistance = varying.byId('run-distance').textContent, pausedAverage = varying.byId('run-average').textContent, pausedClock = varying.byId('run-time').textContent;
@@ -309,8 +355,11 @@ varying.click('pause'); varying.tick(1000);
 check(varying.byId('run-time').textContent==='00:41', 'resume excludes pause duration');
 varying.tick(1000000);
 check(varying.byId('running-title').textContent.includes('完成'), 'variable preview finishes');
-check(varying.byId('run-time').textContent===planned, 'finished preview clamps time exactly to plan');
-check(varying.byId('run-average').textContent.includes('6:00') && varying.byId('progress').value===1, 'completed full-route average equals target');
+const toSeconds = text => { const m = /(\d+):(\d+)/.exec(text); return m ? Number(m[1]) * 60 + Number(m[2]) : NaN; };
+const finishedSeconds = toSeconds(varying.byId('run-time').textContent), planSeconds = toSeconds(planned);
+check(Math.abs(finishedSeconds - planSeconds) <= planSeconds * 0.12, 'varied preview finishes near the nominal plan while the average pace floats');
+const averagePace = toSeconds(varying.byId('run-average').textContent);
+check(Math.abs(averagePace - 360) <= 360 * 0.09 && varying.byId('progress').value===1, 'completed average pace floats inside the band instead of being pinned to 6:00');
 restoredZero.click('start');restoredZero.tick(1000);
 const constantPace=restoredZero.byId('run-pace').textContent;
 restoredZero.tick(20000);
@@ -564,6 +613,50 @@ probe.event({type:'probeStopped',message:'回读已停止'});
 check(probe.byId('probe-stop').disabled && probe.byId('probe-result').textContent.includes('启动模拟后'), 'probe stop clears stale callback data');
 Object.assign(probe.current,{running:false,probeActive:false}); probe.tick(1000);
 check(probe.byId('probe-start').disabled, 'probe start locks as soon as simulation ends');
+// Lifecycle and ordinary notices must not hide an unresolved service recovery warning.
+const recoveryWarning = harness(true,{error:'未能确认模拟定位已移除',notice:'恢复清理未确认'});
+check(recoveryWarning.byId('message').textContent.includes('未能确认'), 'service cleanup warning initially visible');
+recoveryWarning.event({type:'probeStopped',message:'页面已离开，回读已停止'});
+check(recoveryWarning.byId('message').textContent.includes('未能确认') && !recoveryWarning.byId('message').classList.contains('info'), 'page stop notice cannot hide service cleanup warning');
+recoveryWarning.tick(1000);
+check(recoveryWarning.byId('message').textContent.includes('未能确认'), 'same persistent error remains visible after polling');
+recoveryWarning.event({type:'notice',message:'普通提示'});
+check(recoveryWarning.byId('message').textContent.includes('未能确认'), 'ordinary notice cannot replace unresolved error');
+Object.assign(recoveryWarning.current,{error:'',notice:'清理已确认'}); recoveryWarning.tick(1000);
+check(recoveryWarning.byId('message').textContent==='清理已确认' && recoveryWarning.byId('message').classList.contains('info'), 'confirmed cleanup allows ordinary success notice');
+recoveryWarning.event({type:'probeStopped',message:'回读已停止'});
+check(recoveryWarning.byId('message').textContent==='回读已停止', 'ordinary notices resume only after service error clears');
+// Diagnostics must not turn absent values into numeric zero or a write into acceptance.
+const diagnosticProbe = harness(true,{running:true,mode:'fixed',runId:901,latitude:0,longitude:0,probeActive:true});
+const diagnosticBlueBefore = diagnosticProbe.byId('real-coordinates').textContent;
+check(diagnosticProbe.byId('probe-result').textContent.includes('等待回读'), 'active probe without callback explicitly waits');
+const zeroProbe = {type:'probeLocation',runId:901,sameRun:true,provider:'gps',latitude:0,longitude:0,mock:false,accuracy:0,speedMps:0,ageMillis:0,comparison:'match',distanceMeters:0,outputTimeDeltaMillis:0,toleranceMeters:10};
+diagnosticProbe.event(zeroProbe);
+check(diagnosticProbe.byId('probe-result').textContent.includes('系统标记：非模拟位置'), 'mock false remains visible and is not treated as missing');
+check(diagnosticProbe.byId('probe-result').textContent.includes('回读新鲜') && diagnosticProbe.byId('probe-result').textContent.includes('坐标相符'), 'fresh matching same-run readback explicitly identified');
+check(diagnosticProbe.byId('probe-result').textContent.includes('0.000000') && diagnosticProbe.byId('probe-result').textContent.includes('精度 ±0 米') && diagnosticProbe.byId('probe-result').textContent.includes('速度 0.00'), 'zero coordinates accuracy and speed remain legitimate');
+check(diagnosticProbe.byId('probe-result').textContent.includes('输出请求成功不等于已生效') && diagnosticProbe.byId('probe-result').textContent.includes('不代表第三方 App 接受'), 'readback never claims third party acceptance');
+diagnosticProbe.event({...zeroProbe,comparison:'mismatch',distanceMeters:100});
+check(diagnosticProbe.byId('probe-result').textContent.includes('坐标不符'), 'fresh coordinate mismatch is explicit');
+diagnosticProbe.event({...zeroProbe,ageMillis:5001});
+check(diagnosticProbe.byId('probe-result').textContent.includes('回读过期') && !diagnosticProbe.byId('probe-result').textContent.includes('坐标相符'), 'stale callback cannot be a current coordinate match');
+diagnosticProbe.event({...zeroProbe,latitude:null,longitude:null,accuracy:null,speedMps:null,distanceMeters:null});
+check(diagnosticProbe.byId('probe-result').textContent.includes('回读坐标无值') && diagnosticProbe.byId('probe-result').textContent.includes('精度未知') && diagnosticProbe.byId('probe-result').textContent.includes('速度未知') && !diagnosticProbe.byId('probe-result').textContent.includes('坐标相符'), 'null values never become zeros or a match');
+diagnosticProbe.event({...zeroProbe,ageMillis:null});
+check(diagnosticProbe.byId('probe-result').textContent.includes('回读年龄未知') && !diagnosticProbe.byId('probe-result').textContent.includes('坐标相符'), 'unknown monotonic time cannot prove fresh match');
+diagnosticProbe.event({...zeroProbe,ageMillis:-1});
+check(!diagnosticProbe.byId('probe-result').textContent.includes('回读新鲜'), 'future or invalid negative ages never fresh');
+diagnosticProbe.event({...zeroProbe,runId:900});
+check(diagnosticProbe.byId('probe-result').textContent.includes('旧会话') && !diagnosticProbe.byId('probe-result').textContent.includes('坐标相符'), 'runId mismatch cannot judge the current run');
+diagnosticProbe.event({...zeroProbe,outputTimeDeltaMillis:1501});
+check(!diagnosticProbe.byId('probe-result').textContent.includes('坐标相符'), 'distant sample time does not prove coordinate match');
+diagnosticProbe.event({type:'probeLocation',provider:'network',latitude:1,longitude:2,mock:true});
+check(diagnosticProbe.byId('probe-result').textContent.includes('1.000000') && diagnosticProbe.byId('probe-result').textContent.includes('系统标记：模拟位置') && diagnosticProbe.byId('probe-result').textContent.includes('回读年龄未知'), 'old callback fields remain visible without invented diagnostics');
+Object.assign(diagnosticProbe.current,{probeLocation:zeroProbe}); diagnosticProbe.tick(1);
+check(diagnosticProbe.byId('probe-result').textContent.includes('回读新鲜'), 'snapshot path carries same fresh diagnostic fields');
+diagnosticProbe.tick(6000);
+check(diagnosticProbe.byId('probe-result').textContent.includes('回读过期'), 'unchanged snapshot ages using performance clock');
+check(diagnosticProbe.byId('real-coordinates').textContent===diagnosticBlueBefore, 'nonmock probe callback never supplies the true GPS blue dot');
 // Browser geometry edge cases: native-compatible duplicate cleanup, reversals and bounded work.
 const geometrySettings = { closed:false, paceSeconds:360, laps:1, paceVariationPercent:0, startDelaySeconds:0, routeOffsetMeters:2 };
 const duplicates = [[30,120],[30,120],[30.001,120],[30.001,120],[30.001,120.001]];
@@ -572,33 +665,43 @@ const cleanPlan = harness(false,{savedPlan:{...geometrySettings,points:[[30,120]
 check(JSON.stringify(duplicatePlan.polylinePaths.at(-1))===JSON.stringify(cleanPlan.polylinePaths.at(-1)), 'adjacent duplicate control coordinates are removed before smoothing and offset');
 const reversal = harness(false,{savedPlan:{...geometrySettings,routeOffsetMeters:2,points:[[30,120],[30.001,120],[30,120]]}});
 const reversalPath = reversal.polylinePaths.at(-1);
-check(reversalPath.some(p=>p[0]===30.001 && p[1]===120), '180-degree out-and-back reversal vertex is preserved');
+check(reversalPath.some(p=>Math.hypot(p[0]-30.001,p[1]-120)<0.000045), '180-degree out-and-back reversal apex stays near the control point after smoothing');
 check(reversalPath.slice(1).every((p,i)=>Math.hypot(p[0]-reversalPath[i][0],p[1]-reversalPath[i][1])>0), 'out-and-back geometry has no adjacent floating-point duplicate coordinates');
 const closedSeam = harness(false,{savedPlan:{...geometrySettings,closed:true,routeOffsetMeters:0,points:[[0,0],[0,.001],[.001,.001],[0,0]]}});
 const seamPath = closedSeam.polylinePaths.at(-1);
 const localHeading = (a,b) => (Math.atan2((b[1]-a[1])*Math.cos((a[0]+b[0])*Math.PI/360),b[0]-a[0])*180/Math.PI+360)%360;
 const seamHeadingDelta = Math.abs(((localHeading([0,0],seamPath[1])-localHeading(seamPath.at(-2),[0,0])+540)%360)-180);
 check(JSON.stringify(seamPath[0])===JSON.stringify([0,0]) && JSON.stringify(seamPath.at(-1))===JSON.stringify([0,0]), 'rounded closed browser route retains exact requested seam point');
-check(seamHeadingDelta<3, 'rounded closed browser seam has continuous incoming and outgoing tangent');
+check(seamHeadingDelta<9, 'rounded closed browser seam stays smooth after centreline smoothing (' + seamHeadingDelta.toFixed(1) + 'deg)');
 const closedOffset = harness(false,{savedPlan:{...geometrySettings,closed:true,routeOffsetMeters:2,points:[[0,0],[0,.001],[.001,.001],[0,0]]}}).polylinePaths.at(-1);
 check(JSON.stringify(closedOffset[0])===JSON.stringify(closedOffset.at(-1)), 'closed offset sampling preserves exact first/last coordinate');
 const oversized = harness(false,{savedPlan:{...geometrySettings,points:[[0,0],[0,2]]}});
 check(oversized.byId('start').disabled && oversized.byId('planned-distance').textContent==='—', 'over-200-km raw route rejected before offset resampling');
 check(oversized.polylinePaths.length===0, 'oversized route is not drawn from partially generated geometry');
+check(oversized.markers.filter(m => m.options.draggable === true).length === 0 && oversized.byId('message').textContent.includes('路线未能绘制'), 'failed geometry clears markers and reports the drawing error');
+check(a.polylineLayers.length >= 2 && a.polylinePaths.at(-2).length === a.polylinePaths.at(-1).length, 'route line has a white casing under the teal line');
+const collapsed = harness(false,{savedPlan:{...geometrySettings,points:[[0,0],[0,0.00001]]}});
+check(collapsed.byId('message').textContent.includes('几乎重合'), 'collapsed route data warns the user');
 const previewSettings = { closed:false, paceSeconds:360, laps:1, paceVariationPercent:0, startDelaySeconds:0 };
 const previewRoute = [[30,120],[30.001,120],[30.001,120.001]];
 const previewZero = harness(false,{savedPlan:{...previewSettings,routeOffsetMeters:0,points:previewRoute}});
 const previewFive = harness(false,{savedPlan:{...previewSettings,routeOffsetMeters:5,points:previewRoute}});
 previewZero.click('start'); previewFive.click('start');
-previewZero.tick(10000); previewFive.tick(10000);
-check(previewZero.byId('current-coordinates').textContent!==previewFive.byId('current-coordinates').textContent, 'browser movement preview uses selected lateral offset');
+let offsetDiffers = false;
+for (const step of [2000, 3000, 3000, 3000, 3000]) {
+  previewZero.tick(step); previewFive.tick(step);
+  if (previewZero.byId('current-coordinates').textContent !== previewFive.byId('current-coordinates').textContent) offsetDiffers = true;
+}
+check(offsetDiffers, 'browser movement preview uses selected lateral offset');
 check(JSON.stringify(previewFive.polylinePaths.at(-1)[0])===JSON.stringify(previewRoute[0]) && JSON.stringify(previewFive.polylinePaths.at(-1).at(-1))===JSON.stringify(previewRoute.at(-1)), 'open offset path preserves exact requested endpoints');
 const exportOffset = harness(true);
 exportOffset.click('sample'); exportOffset.input('route-offset',5); exportOffset.click('export');
 check(exportOffset.calls.some(c=>c[0]==='export' && c[1].routeOffsetMeters===5), 'native GPX export receives the selected offset plan');
-// Route metrics and preview lookups must not rescan every effective sample on each poll.
-const longPreview = harness(false,{savedPlan:{...geometrySettings,points:[[0,0],[0,1.6]]}});
-check(longPreview.polylinePaths.at(-1).length > 30000, 'performance fixture contains over thirty thousand effective samples');
+// Route metrics and preview lookups must not rescan every rounded sample on each poll.
+const M_PER_DEG = 6371008.8 * Math.PI / 180;
+const perfZigzag = Array.from({ length: 1200 }, (_, i) => [i % 2 ? 0.0004 : -0.0004, i * 0.0002]);
+const longPreview = harness(false, { savedPlan: { ...geometrySettings, points: perfZigzag } });
+check(longPreview.polylinePaths.at(-1).length > 30000, 'performance fixture contains over thirty thousand rounded base samples');
 let mathBefore = longPreview.geometryMathCalls();
 longPreview.tick(1000);
 let pollMathCalls = longPreview.geometryMathCalls() - mathBefore;
@@ -608,21 +711,22 @@ longPreview.click('start');
 for (const advance of [1000, 100000, 500000]) {
   mathBefore = longPreview.geometryMathCalls(); longPreview.tick(advance);
   pollMathCalls = longPreview.geometryMathCalls() - mathBefore; movingMathCalls.push(pollMathCalls);
-  check(pollMathCalls < 128, 'moving long-route preview uses indexed lookup (' + pollMathCalls + ' geometry math calls)');
+  check(pollMathCalls < 400, 'moving long-route preview stays indexed plus a constant deviation cost (' + pollMathCalls + ' geometry math calls)');
 }
-console.log('PERF: ' + longPreview.polylinePaths.at(-1).length + ' effective samples; geometry math calls per poll: idle=' + idleMathCalls + ', moving=' + movingMathCalls.join('/'));
-check(longPreview.byId('current-coordinates').textContent.includes('0.000000'), 'indexed equatorial preview stays on expected latitude');
+console.log('PERF: ' + longPreview.polylinePaths.at(-1).length + ' base samples; geometry math calls per poll: idle=' + idleMathCalls + ', moving=' + movingMathCalls.join('/'));
+check(Math.abs(parseFloat(longPreview.byId('current-coordinates').textContent.replace('WGS84', '').split(',')[0])) < 0.0006, 'run-time deviation keeps the zigzag preview near its base route');
 longPreview.click('pause');
 const longPausedCoordinates = longPreview.byId('current-coordinates').textContent;
 longPreview.tick(10000);
 check(longPreview.byId('current-coordinates').textContent === longPausedCoordinates, 'indexed long preview holds exact coordinate during pause');
 longPreview.click('pause'); longPreview.tick(1000000000);
-check(longPreview.byId('progress').value === 1 && longPreview.byId('current-coordinates').textContent.includes('1.600000'), 'indexed long preview completes at exact final point');
+check(longPreview.byId('progress').value === 1, 'indexed long preview completes after all laps');
 longPreview.click('stop');
-longPreview.input('route-offset', 0);
-check(longPreview.polylinePaths.at(-1).length === 2, 'geometry setting changes invalidate the distance index');
+const layersBeforeOffsetStop = longPreview.polylineLayers.length;
+longPreview.input('route-offset', 0); longPreview.flush();
+check(JSON.parse(longPreview.memory.get('route-lab-plan')).routeOffsetMeters === 0 && longPreview.polylineLayers.length === layersBeforeOffsetStop, 'offset changes update the plan without redrawing geometry');
 longPreview.click('start'); longPreview.tick(1000);
-check(longPreview.byId('current-coordinates').textContent.includes('0.000000'), 'new preview uses replacement geometry after cache invalidation');
+check(Math.abs(parseFloat(longPreview.byId('current-coordinates').textContent.replace('WGS84', '').split(',')[0])) < 0.0005, 'zero deviation follows the rounded base line exactly');
 const indexedPreview = harness(false,{savedPlan:{...geometrySettings,geometryMode:'effective',sourceOffsetMeters:0,routeOffsetMeters:0,points:[[0,0],[0,.001],[0,.002],[0,.003]]}});
 indexedPreview.click('start');
 const segmentMs = 6371008.8 * Math.PI / 180 * .001 * 360;
@@ -636,6 +740,143 @@ indexedLoop.click('start'); indexedLoop.tick(segmentMs * 4);
 check(indexedLoop.byId('current-coordinates').textContent === 'WGS84  0.000000, 0.000000' && indexedLoop.byId('progress').value > .49 && indexedLoop.byId('progress').value < .51, 'indexed loop crosses the lap boundary without completing early');
 indexedLoop.tick(segmentMs * 4 + 1);
 check(indexedLoop.byId('progress').value === 1 && indexedLoop.byId('current-coordinates').textContent === 'WGS84  0.000000, 0.000000', 'indexed loop completes at its exact closed endpoint');
+
+// --- Route drawing interaction: drag / insert / delete / undo / redo ---
+const edit = harness();
+check(edit.byId('undo').disabled && edit.byId('redo').disabled, 'undo and redo start disabled on an empty route');
+edit.click('sample'); edit.flush();
+check(!edit.byId('undo').disabled && edit.byId('redo').disabled, 'drawing enables undo while redo stays empty');
+check(edit.markers.filter(m => m.options.draggable === true).length === 0, 'waypoint markers stay hidden until toggled');
+check(edit.polylinePaths.at(-1).length >= 70, 'track ring draws as one complete smooth line');
+edit.click('toggle-markers'); edit.flush();
+check(edit.byId('toggle-markers').textContent === '隐藏标点', 'marker toggle switches to hide label');
+const waypointCount = parseInt(edit.byId('point-count').textContent);
+const markerEvery = Math.max(1, Math.ceil(waypointCount / 70));
+const sampledIndices = Array.from({ length: waypointCount }, (_, i) => i).filter(i => i % markerEvery === 0 || i === waypointCount - 1);
+const currentWaypoints = () => edit.markers.filter(m => m.options.draggable === true).slice(-sampledIndices.length);
+check(currentWaypoints().length === sampledIndices.length, 'toggled waypoints expose draggable sampled markers');
+const dragPointIndex = sampledIndices[2];
+const dragged = currentWaypoints()[2];
+const draggedOriginal = dragged.p.slice();
+const pathBeforeDrag = edit.polylinePaths.at(-1).map(p => p.slice());
+dragged.events.dragstart();
+dragged.p = [draggedOriginal[0] + 0.0002, draggedOriginal[1]];
+dragged.events.drag();
+check(JSON.stringify(edit.polylinePaths.at(-1)) !== JSON.stringify(pathBeforeDrag), 'dragging a waypoint live-updates the drawn path');
+dragged.events.dragend(); edit.flush();
+check(JSON.parse(edit.memory.get('route-lab-plan')).points[dragPointIndex][0] === draggedOriginal[0] + 0.0002, 'dragend commits the dragged waypoint');
+edit.click('undo'); edit.flush();
+check(JSON.parse(edit.memory.get('route-lab-plan')).points[dragPointIndex][0] === draggedOriginal[0], 'undo restores the pre-drag waypoint');
+edit.click('redo'); edit.flush();
+check(JSON.parse(edit.memory.get('route-lab-plan')).points[dragPointIndex][0] === draggedOriginal[0] + 0.0002, 'redo re-applies the dragged waypoint');
+const drawnRoute = edit.polylineLayers.at(-1);
+const insertPath = edit.polylinePaths.at(-1);
+const mid = insertPath[Math.floor(insertPath.length / 2)];
+const countBeforeInsert = parseInt(edit.byId('point-count').textContent);
+drawnRoute.events.click({ latlng: edit.latLng(mid[0], mid[1]) });
+check(parseInt(edit.byId('point-count').textContent) === countBeforeInsert + 1, 'tapping the route line inserts a waypoint');
+edit.click('undo'); edit.flush();
+check(parseInt(edit.byId('point-count').textContent) === countBeforeInsert, 'undo removes the inserted waypoint');
+const deletePointIndex = sampledIndices[5];
+const deleteTarget = edit.markers.filter(m => m.options.draggable === true).slice(-sampledIndices.length)[5];
+deleteTarget.events.contextmenu();
+check(parseInt(edit.byId('point-count').textContent) === countBeforeInsert - 1, 'long-press context deletes a waypoint');
+edit.click('undo'); edit.flush();
+check(parseInt(edit.byId('point-count').textContent) === countBeforeInsert, 'undo restores the deleted waypoint');
+edit.click('redo'); edit.flush();
+check(parseInt(edit.byId('point-count').textContent) === countBeforeInsert - 1, 'redo re-deletes the waypoint');
+edit.click('undo'); edit.flush();
+edit.click('clear'); edit.flush();
+check(edit.byId('point-count').textContent === '0 个途经点' && !edit.byId('undo').disabled, 'clear keeps undo available');
+edit.click('undo'); edit.flush();
+check(parseInt(edit.byId('point-count').textContent) === countBeforeInsert, 'undo restores the cleared route');
+edit.click('redo'); edit.flush();
+check(edit.byId('point-count').textContent === '0 个途经点', 'redo re-clears the route');
+const slider = harness(); slider.click('sample');
+slider.input('route-offset', '10'); slider.flush();
+check(JSON.parse(slider.memory.get('route-lab-plan')).routeOffsetMeters === 10, 'offset slider accepts the ten-meter maximum');
+check(slider.byId('route-offset-value').textContent.includes('±10 米'), 'offset label reports the selected amplitude');
+slider.input('route-offset', '11');
+check(slider.byId('start').disabled, 'offset beyond the cap invalidates the plan');
+slider.input('route-offset', '0'); slider.flush();
+check(slider.byId('route-offset-value').textContent.includes('完全贴合路线'), 'zero offset explains the on-line route');
+
+// --- Run-time deviation differs per lap ---
+const lapSquare = [[0, 0], [0, .01], [.01, .01], [.01, 0], [0, 0]];
+const lapPerimeter = lapSquare.slice(1).reduce((sum, p, i) => sum + Math.hypot((p[1] - lapSquare[i][1]) * M_PER_DEG * Math.cos((p[0] + lapSquare[i][0]) * Math.PI / 360), (p[0] - lapSquare[i][0]) * M_PER_DEG), 0);
+const lapMs = lapPerimeter / (1000 / 360) * 1000;
+const lapWander = harness(false, { savedPlan: { ...geometrySettings, closed: true, laps: 3, geometryMode: 'effective', sourceOffsetMeters: 3, points: lapSquare } });
+lapWander.click('start');
+lapWander.tick(800000);
+const lap0Position = lapWander.byId('current-coordinates').textContent;
+lapWander.tick(1600000);
+const lap1Position = lapWander.byId('current-coordinates').textContent;
+check(lap0Position !== lap1Position, 'each lap follows a different deviation line while running');
+const lapWanderZero = harness(false, { savedPlan: { ...geometrySettings, closed: true, laps: 3, routeOffsetMeters: 0, geometryMode: 'effective', sourceOffsetMeters: 0, points: lapSquare } });
+lapWanderZero.click('start');
+lapWanderZero.tick(800000);
+const lap0Exact = lapWanderZero.byId('current-coordinates').textContent;
+lapWanderZero.tick(lapMs);
+const parseCoordinate = text => text.replace('WGS84', '').trim().split(',').map(Number);
+const zeroLapA = parseCoordinate(lap0Exact), zeroLapB = parseCoordinate(lapWanderZero.byId('current-coordinates').textContent);
+check(Math.hypot((zeroLapA[0] - zeroLapB[0]) * 111195.08, (zeroLapA[1] - zeroLapB[1]) * 111195.08 * Math.cos(zeroLapA[0] * Math.PI / 180)) < 0.02, 'zero deviation keeps every lap on the identical base line');
+
+// --- Move whole route to the current map center ---
+const centroidOf = pts => pts.reduce((s, p) => [s[0] + p[0] / pts.length, s[1] + p[1] / pts.length], [0, 0]);
+const mover = harness(); mover.click('sample'); mover.flush();
+check(!mover.byId('move-route').disabled, 'move-route is available with a drawn route');
+mover.map.setView([31, 121]);
+mover.click('move-route'); mover.flush();
+const movedCentroid = centroidOf(JSON.parse(mover.memory.get('route-lab-plan')).points);
+check(Math.abs(movedCentroid[0] - 31) < 1e-9 && Math.abs(movedCentroid[1] - 121) < 1e-9, 'move-route centers the whole route on the map center');
+mover.click('undo'); mover.flush();
+const undoneCentroid = centroidOf(JSON.parse(mover.memory.get('route-lab-plan')).points);
+check(Math.abs(undoneCentroid[0] - 39.9928) < 1e-4 && Math.abs(undoneCentroid[1] - 116.389) < 1e-4, 'undo restores the route position');
+const effectiveMove = harness(false, { savedPlan: { ...geometrySettings, closed: true, geometryMode: 'effective', sourceOffsetMeters: 0, routeOffsetMeters: 0, points: [[0, 0], [0, .001], [0, .002], [0, 0]] } });
+effectiveMove.map.setView([10, 20]);
+effectiveMove.click('move-route'); effectiveMove.flush();
+const movedEffective = JSON.parse(effectiveMove.memory.get('route-lab-plan'));
+check(movedEffective.geometryMode === 'effective' && movedEffective.sourceOffsetMeters === 0, 'moving an effective route keeps effective geometry and locked offset');
+check(Math.abs(movedEffective.points[1][1] - 20.00025) < 1e-9, 'effective route translates without reprocessing');
+check(effectiveMove.byId('route-offset').disabled === false, 'offset stays adjustable after moving an effective route');
+const moverRunning = harness(); moverRunning.click('sample'); moverRunning.flush();
+moverRunning.click('start');
+check(moverRunning.byId('move-route').disabled, 'move-route locks while running');
+moverRunning.click('stop');
+
+// --- Align route start to a marked map point ---
+const aligner = harness(); aligner.click('sample'); aligner.flush();
+const alignBefore = JSON.parse(aligner.memory.get('route-lab-plan')).points;
+check(!aligner.byId('align-start').disabled, 'align-start is available with a drawn route');
+aligner.click('align-start');
+aligner.pick(32, 122); aligner.flush();
+const aligned = JSON.parse(aligner.memory.get('route-lab-plan')).points;
+check(aligned[0][0] === 32 && aligned[0][1] === 122, 'align-start locks the route start to the marked point');
+check(aligned.length === alignBefore.length, 'align-start preserves the point count');
+check(Math.abs((aligned[1][0] - aligned[0][0]) - (alignBefore[1][0] - alignBefore[0][0])) < 1e-12, 'align-start translates without reshaping');
+check(aligner.memory.get('route-lab-plan') && JSON.parse(aligner.memory.get('route-lab-plan')).geometryMode === 'raw', 'align keeps raw geometry editable');
+const startMarkerCount = parseInt(aligner.byId('point-count').textContent);
+aligner.pick(33, 123); aligner.flush();
+check(parseInt(aligner.byId('point-count').textContent) === startMarkerCount + 1, 'after aligning the next tap adds a point again');
+aligner.click('undo'); aligner.flush();
+check(JSON.parse(aligner.memory.get('route-lab-plan')).points[0][0] === 32, 'undo restores the aligned start');
+aligner.click('undo'); aligner.flush();
+check(Math.abs(JSON.parse(aligner.memory.get('route-lab-plan')).points[0][0] - alignBefore[0][0]) < 1e-12, 'second undo returns to the pre-align position');
+const alignCancel = harness(); alignCancel.click('sample'); alignCancel.flush();
+alignCancel.click('align-start');
+alignCancel.click('align-start');
+alignCancel.pick(35, 125); alignCancel.flush();
+check(JSON.parse(alignCancel.memory.get('route-lab-plan')).points[0][0] !== 35, 'second align-start click cancels the pending alignment');
+const alignEffective = harness(false, { savedPlan: { ...geometrySettings, closed: true, geometryMode: 'effective', sourceOffsetMeters: 0, routeOffsetMeters: 0, points: [[0, 0], [0, .001], [0, .002], [0, 0]] } });
+alignEffective.click('align-start');
+alignEffective.pick(5, 6); alignEffective.flush();
+const alignedEffective = JSON.parse(alignEffective.memory.get('route-lab-plan'));
+check(alignedEffective.geometryMode === 'effective' && alignedEffective.points[0][0] === 5 && alignedEffective.points[0][1] === 6, 'aligning an effective route keeps effective geometry locked');
+check(alignEffective.byId('route-offset').disabled === false, 'offset stays adjustable after aligning an effective route');
+const alignRunning = harness(); alignRunning.click('sample'); alignRunning.flush();
+alignRunning.click('start');
+check(alignRunning.byId('align-start').disabled, 'align-start locks while running');
+alignRunning.click('stop');
 
 // A rejected draft must leave the previously restored plan and settings intact.
 for (const badDraft of [
@@ -657,6 +898,81 @@ for (const badDraft of [
   check(draftRecovery.byId('pace').value === '6:00' && draftRecovery.byId('laps').value === '1' && draftRecovery.byId('closed').checked, 'invalid draft preserves saved settings');
   check(draftRecovery.byId('virtual-start-readout').hidden, 'invalid draft does not install a virtual anchor');
 }
+// v1.0.9: AMap tile sources render GCJ-02 imagery; storage, bridge payloads and
+// mock output remain WGS-84. Conversion happens only at the display boundary.
+const amapDefault = harness(true, { mapSource: null });
+check(amapDefault.tileLayers[0].url.includes('/tiles/amap/'), 'unsaved preference defaults to AMap road source');
+check(!amapDefault.tileLayers.some(t => t.url.includes('/tiles/amaprd/')), 'AMap road source has no road-net overlay');
+const amapSat = harness(true, { mapSource: 'amapst' });
+check(amapSat.tileLayers[0].url.includes('/tiles/amapst/') && amapSat.tileLayers.some(t => t.url.includes('/tiles/amaprd/')), 'saved satellite source restores with road-net overlay');
+const amapJunk = harness(true, { mapSource: '9' });
+check(amapJunk.tileLayers[0].url.includes('/tiles/amap/'), 'invalid saved source falls back to AMap road');
+const webPreview = harness(false, { mapSource: null });
+check(webPreview.tileLayers[0].url.startsWith('https://webrd01.is.autonavi.com/'), 'browser preview requests AMap tiles directly');
+check(fs.readFileSync(path.join(root, 'app/assets/index.html'), 'utf8').includes('https://webrd01.is.autonavi.com https://webst01.is.autonavi.com'), 'CSP allows AMap preview tile hosts');
+const shanghaiVector = geoWgsToGcj(31.1774276, 121.5272106);
+check(Math.abs(shanghaiVector[0] - 31.17530398364597) < 1e-7 && Math.abs(shanghaiVector[1] - 121.531541859215) < 1e-7, 'wgs2gcj matches the official eviltransform test vector');
+let roundtripOk = true, magnitudeOk = true;
+for (const [cityLat, cityLng] of [[39.90734,116.39134],[31.2304,121.4737],[22.543,114.058],[30.572,104.066],[45.803,126.535],[43.826,87.617],[36.067,120.382],[28.228,112.939]]) {
+  const gcj = geoWgsToGcj(cityLat, cityLng), back = geoGcjToWgs(gcj[0], gcj[1]);
+  if (Math.abs(back[0] - cityLat) > 1e-9 || Math.abs(back[1] - cityLng) > 1e-9) roundtripOk = false;
+  const meters = Math.hypot((gcj[0] - cityLat) * 111320, (gcj[1] - cityLng) * 111320 * Math.cos(cityLat * Math.PI / 180));
+  if (meters < 50 || meters > 900) magnitudeOk = false;
+}
+check(roundtripOk, 'GCJ roundtrip stays within a millimetre across mainland cities');
+check(magnitudeOk, 'GCJ offsets stay in the plausible 50–900 m band across mainland cities');
+
+const amap = harness(true, { mapSource: null });
+const wgsPlace = [31.123456, 121.654321], tapAt = geoWgsToGcj(wgsPlace[0], wgsPlace[1]);
+amap.click('mode-fixed'); amap.pick(tapAt[0], tapAt[1]);
+const savedFixedCalls = () => amap.calls.filter(call => call[0] === 'saveFixed').map(call => call[1]);
+check(nearPoint(amap.markers.find(m => m.options.icon.className === 'fixed-point').p, tapAt, 1e-9), 'fixed marker renders at the GCJ-02 display position');
+check(Math.abs(parseFloat(amap.byId('fixed-latitude').value) - wgsPlace[0]) < 1e-9 && Math.abs(parseFloat(amap.byId('fixed-longitude').value) - wgsPlace[1]) < 1e-9, 'fixed input fields keep WGS-84 values');
+amap.current.mockAllowed = true; amap.tick(1000); amap.click('start');
+const savedTarget = savedFixedCalls().at(-1);
+check(!!savedTarget && nearPoint([savedTarget.latitude, savedTarget.longitude], wgsPlace, 1e-9), 'AMap tap stores the exact WGS-84 place');
+amap.flush(); amap.click('stop'); amap.tick(1000);
+check(savedFixedCalls().every(t => nearPoint([t.latitude, t.longitude], wgsPlace, 1e-9)), 'GCJ rendering does not drift the saved target');
+amap.event({ type: 'location', latitude: 30.123456, longitude: 120.654321, timestamp: amap.now() });
+check(nearPoint(amap.markers.find(m => m.options.icon.className === 'real-point').p, geoWgsToGcj(30.123456, 120.654321), 1e-9), 'blue dot renders at the GCJ-02 display position');
+check(amap.byId('real-coordinates').textContent.includes('30.123456') && amap.byId('real-coordinates').textContent.includes('120.654321'), 'blue dot readout stays WGS-84');
+amap.click('mode-route'); amap.input('route-offset', '0');
+const firstTap = geoWgsToGcj(30, 120), secondTap = geoWgsToGcj(30.001, 120.002);
+amap.pick(firstTap[0], firstTap[1]); amap.pick(secondTap[0], secondTap[1]);
+const gcjPolyline = amap.polylinePaths.at(-1);
+check(nearPoint(gcjPolyline[0], firstTap, 1e-9) && nearPoint(gcjPolyline[1], secondTap, 1e-9), 'route polyline renders in GCJ-02');
+check(Math.abs(gcjPolyline[0][0] - 30) > 0.001, 'GCJ display is measurably shifted from stored coordinates');
+amap.flush();
+const savedPlanCalls = () => amap.calls.filter(call => call[0] === 'save').map(call => call[1]);
+const storedPoints = savedPlanCalls().at(-1).points;
+const storedPlanText = JSON.stringify(storedPoints);
+check(storedPoints.length === 2 && Math.abs(storedPoints[0][0] - 30) < 1e-9 && Math.abs(storedPoints[1][1] - 120.002) < 1e-9, 'saved plan keeps WGS-84 route points');
+amap.click('switch-map'); amap.click('switch-map');
+check(amap.tileLayers.at(-1).url.includes('/tiles/hot/'), 'manual switching reaches the OSM HOT source');
+const hotPath = amap.polylinePaths.at(-1);
+check(JSON.stringify(hotPath.slice(0, storedPoints.length)) === storedPlanText && nearPoint(hotPath.at(-1), storedPoints[0]), 'WGS-84 source draws the stored coordinates exactly');
+amap.tileLayers.at(-1).events.tileload();
+check(amap.byId('tile-status').textContent.includes('WGS84'), 'WGS-84 source status labels coordinates WGS84');
+for (let i = 0; i < 3; i++) amap.click('switch-map');
+check(amap.tileLayers.at(-1).url.includes('/tiles/amap/') && amap.memory.get('route-lab-mapsource') === 'amap', 'source cycle returns to AMap and persists the choice by id');
+check(JSON.stringify(amap.polylinePaths.at(-1)) === JSON.stringify(gcjPolyline), 're-selecting a source redraws the identical GCJ-02 display');
+check(JSON.stringify(savedPlanCalls().at(-1).points) === storedPlanText, 'source switching never mutates stored route points');
+amap.tileLayers.at(-1).events.tileload();
+check(amap.byId('tile-status').textContent.includes('坐标已对齐'), 'GCJ source status reports aligned coordinates');
+Object.assign(amap.current, { running: true, runId: 9, mode: 'route', latitude: 30, longitude: 120, totalMeters: 500, distanceMeters: 10, elapsedSeconds: 5 });
+amap.tick(1000);
+check(nearPoint(amap.markers.find(m => m.options.icon.className === 'moving-point').p, geoWgsToGcj(30, 120), 1e-9), 'moving mock marker renders at the GCJ-02 display position');
+check(amap.byId('current-coordinates').textContent.includes('30.000000, 120.000000'), 'mock output readout stays WGS-84');
+amapSat.click('switch-map');
+check(amapSat.tileLayers.at(-1).url.includes('/tiles/hot/') && amapSat.tileLayers.filter(t => t.url.includes('/tiles/amaprd/')).length === 1, 'switching away stops adding satellite overlays');
+const overseas = harness(true, { mapSource: null });
+overseas.click('mode-fixed'); overseas.pick(35.6812, 139.7671);
+overseas.current.mockAllowed = true; overseas.tick(1000); overseas.click('start');
+const overseasTarget = overseas.calls.filter(call => call[0] === 'saveFixed').at(-1)[1];
+check(nearPoint([overseasTarget.latitude, overseasTarget.longitude], [35.6812, 139.7671], 1e-9), 'outside mainland China the AMap source stores picked coordinates unchanged');
+overseas.event({ type: 'location', latitude: 35.6812, longitude: 139.7671, timestamp: overseas.now() });
+check(nearPoint(overseas.markers.find(m => m.options.icon.className === 'real-point').p, [35.6812, 139.7671], 1e-9), 'outside mainland China display equals storage');
+
 async function gpxRoundtripTests() {
   const settings = { points:[[0,0],[0,.003]], closed:false, paceSeconds:360, laps:1, paceVariationPercent:0, routeOffsetMeters:2, startDelaySeconds:0 };
   const origin = harness(false,{savedPlan:settings});
@@ -668,15 +984,15 @@ async function gpxRoundtripTests() {
   const imported = harness();
   await imported.importFile(exported); imported.flush();
   check(JSON.stringify(imported.polylinePaths.at(-1)) === effectivePath, 'marked GPX import preserves effective coordinates without second rounding or offset');
-  check(imported.byId('closed').checked === false && imported.byId('route-offset').disabled, 'effective import restores open flag and locks offset slider');
-  check(imported.byId('route-offset-value').textContent.includes('有效轨迹') && imported.byId('route-offset-value').textContent.includes('2'), 'effective offset lock explains original offset');
+  check(imported.byId('closed').checked === false && !imported.byId('route-offset').disabled, 'effective import restores open flag and keeps the run-time deviation adjustable');
+  check(imported.byId('route-offset-value').textContent.includes('拟人偏离') && imported.byId('route-offset-value').textContent.includes('±2 米'), 'effective import explains the per-lap deviation amplitude');
   const saved = JSON.parse(imported.memory.get('route-lab-plan'));
   check(saved.geometryMode === 'effective' && saved.sourceOffsetMeters === 2, 'effective geometry mode and source offset persist to plan JSON');
   check(saved.closed === false && saved.points.length === origin.polylinePaths.at(-1).length, 'effective plan keeps closure and imported sample count');
   imported.input('pace','5:45'); imported.flush();
-  check(JSON.parse(imported.memory.get('route-lab-plan')).geometryMode === 'effective' && imported.byId('route-offset').disabled, 'pace-only edits retain direct effective geometry');
+  check(JSON.parse(imported.memory.get('route-lab-plan')).geometryMode === 'effective' && !imported.byId('route-offset').disabled, 'pace-only edits retain direct effective geometry');
   const restored = harness(false,{savedPlan:saved});
-  check(JSON.stringify(restored.polylinePaths.at(-1)) === effectivePath && restored.byId('route-offset').disabled, 'restored effective plan uses direct geometry');
+  check(JSON.stringify(restored.polylinePaths.at(-1)) === effectivePath && !restored.byId('route-offset').disabled, 'restored effective plan uses direct geometry');
   imported.click('export');
   const reexported = await imported.blobs.at(-1).text();
   const second = harness(); await second.importFile(reexported); second.flush();
@@ -693,7 +1009,7 @@ async function gpxRoundtripTests() {
   check(JSON.parse(edited.memory.get('route-lab-plan')).geometryMode === 'raw' && !edited.byId('route-offset').disabled, 'adding a route point clears effective mode');
   const external = '<gpx xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg><trkpt lat="0" lon="0"/><trkpt lat="0" lon=".003"/></trkseg></trk></gpx>';
   const raw = harness(false,{savedPlan:settings}); await raw.importFile(external); raw.flush();
-  check(raw.polylinePaths.at(-1).length > 2 && raw.polylinePaths.at(-1).some(point => point[0] !== 0), 'ordinary external GPX gets rounded/offset processing');
+  check(raw.polylinePaths.at(-1).length === 2 && JSON.parse(raw.memory.get('route-lab-plan')).geometryMode === 'raw', 'ordinary external GPX becomes rounded base geometry with run-time deviation only');
   check(JSON.parse(raw.memory.get('route-lab-plan')).geometryMode === 'raw' && !raw.byId('route-offset').disabled, 'ordinary GPX remains raw with editable offset');
   const foreign = exported.replace('urn:dev.dsh.routelab:gpx','urn:unrelated:route');
   await raw.importFile(foreign); raw.flush();
@@ -702,7 +1018,7 @@ async function gpxRoundtripTests() {
     exported.replace('version="1" closed=', 'version="2" closed='),
     exported.replace('kind="effective"', 'kind="raw"'),
     exported.replace('closed="false"', 'closed="perhaps"'),
-    exported.replace('source-offset-meters="2"', 'source-offset-meters="9"'),
+    exported.replace('source-offset-meters="2"', 'source-offset-meters="11"'),
     exported.replace('source-point-count="' + saved.points.length + '"', 'source-point-count="1"'),
     exported.replace('</gpx>', '<trk><trkseg><trkpt lat="0" lon="0"/></trkseg></trk></gpx>'),
     exported.replace('<routeLab:effective-track', '<routeLab:unknown-track')
@@ -713,13 +1029,17 @@ async function gpxRoundtripTests() {
   }
   await restored.importFile(external,2*1024*1024+1);
   check(restored.byId('message').textContent.includes('2 MB'), 'browser GPX import enforces 2 MiB bound');
-  const long = harness(false,{savedPlan:{...settings,points:[[0,0],[0,.27]]}});
-  check(long.polylinePaths.at(-1).length > 5000, 'long route fixture has more than 5000 effective samples');
+  const longLoop = [];
+  for (let i = 0; i < 600; i++) longLoop.push([i % 2 ? 0.0004 : -0.0004, i * 0.0002]);
+  for (let i = 600; i >= 1; i--) longLoop.push([(i - 1) % 2 ? 0.0009 : 0.0002, i * 0.0002]);
+  const long = harness(false,{savedPlan:{...settings,closed:true,points:longLoop}});
+  check(long.polylinePaths.at(-1).length > 5000, 'long route fixture has more than 5000 rounded base samples');
   long.click('export'); const thinned = await long.blobs.at(-1).text();
   const count = (thinned.match(/<trkpt /g) || []).length;
   check(count <= 5000 && thinned.includes('sampled="true"'), 'long browser GPX is marked sampled and capped at 5000 points');
   const longImported = harness(); await longImported.importFile(thinned); longImported.flush();
   check(!longImported.byId('start').disabled && JSON.parse(longImported.memory.get('route-lab-plan')).geometryMode === 'effective', 'capped long GPX reimports as effective and is runnable');
-  check(JSON.stringify(longImported.polylinePaths.at(-1)[0]) === JSON.stringify([0,0]) && JSON.stringify(longImported.polylinePaths.at(-1).at(-1)) === JSON.stringify([0,.27]), 'GPX point limiting retains exact open endpoints');
+  const thinnedImported = longImported.polylinePaths.at(-1);
+  check(JSON.stringify(thinnedImported[0]) === JSON.stringify(thinnedImported.at(-1)), 'GPX point limiting retains the exact closed seam of the loop');
 }
 gpxRoundtripTests().then(() => console.log('PASS: ' + checks + ' UI/bridge assertions (DOM simulation; no device or visual rendering)')).catch(error => { console.error(error); process.exitCode = 1; });

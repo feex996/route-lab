@@ -124,31 +124,39 @@ struct ContentView: View {
     @State private var errorMessage: String?
 
     private var validRoute: Bool {
-        route.count >= 2 && RouteMath.length(route, closed: closed, laps: 1) >= 20 &&
-        RouteMath.length(route, closed: closed, laps: 1) <= 200_000 &&
-        (closed || laps == 1)
+        guard route.count >= 2 && (closed || laps == 1) else { return false }
+        let oneLap = RouteMath.length(route, closed: closed, laps: 1)
+        return oneLap >= 20 && oneLap <= 200_000
+    }
+    private var effectivePreviewTime: Date? {
+        guard let begin = previewStart else { return nil }
+        let reference = pauseStarted ?? previewNow
+        let elapsed = max(0, reference.timeIntervalSince(begin) - pausedTotal)
+        return begin.addingTimeInterval(elapsed)
     }
     private var currentPreviewPoint: RoutePoint? {
-        guard let begin = previewStart, !previewTrack.isEmpty else { return nil }
-        let elapsed: TimeInterval
-        if let pauseStarted { elapsed = max(0, pauseStarted.timeIntervalSince(begin) - pausedTotal) }
-        else { elapsed = max(0, previewNow.timeIntervalSince(begin) - pausedTotal) }
-        let currentTime = begin.addingTimeInterval(elapsed)
+        guard let currentTime = effectivePreviewTime, !previewTrack.isEmpty else { return nil }
         if currentTime <= previewTrack[0].timestamp { return previewTrack[0].point }
-        for index in 1..<previewTrack.count where previewTrack[index].timestamp >= currentTime {
-            let a = previewTrack[index - 1], b = previewTrack[index]
-            let span = b.timestamp.timeIntervalSince(a.timestamp)
-            let fraction = span > 0 ? min(1, max(0, currentTime.timeIntervalSince(a.timestamp) / span)) : 1
-            return RouteMath.interpolate(a.point, b.point, fraction)
+        if let last = previewTrack.last, currentTime >= last.timestamp { return last.point }
+        var low = 0, high = previewTrack.count - 1
+        while low + 1 < high {
+            let middle = (low + high) / 2
+            if previewTrack[middle].timestamp < currentTime { low = middle } else { high = middle }
         }
-        return previewTrack.last?.point
+        let a = previewTrack[low], b = previewTrack[high]
+        let span = b.timestamp.timeIntervalSince(a.timestamp)
+        let fraction = span > 0 ? min(1, max(0, currentTime.timeIntervalSince(a.timestamp) / span)) : 1
+        return RouteMath.interpolate(a.point, b.point, fraction)
     }
     private var previewRemaining: Int {
-        guard let begin = previewStart else { return delaySeconds }
-        let elapsed = pauseStarted.map { $0.timeIntervalSince(begin) - pausedTotal } ?? previewNow.timeIntervalSince(begin) - pausedTotal
+        guard let begin = previewStart, let currentTime = effectivePreviewTime else { return delaySeconds }
+        let elapsed = currentTime.timeIntervalSince(begin)
         return max(0, Int(ceil(Double(delaySeconds) - elapsed)))
     }
-    private var previewRunning: Bool { previewStart != nil && !previewTrack.isEmpty && previewNow < (previewTrack.last?.timestamp ?? .distantPast) }
+    private var previewRunning: Bool {
+        guard let currentTime = effectivePreviewTime, let end = previewTrack.last?.timestamp else { return false }
+        return isPaused || currentTime < end
+    }
 
     var body: some View {
         NavigationStack {
@@ -187,7 +195,8 @@ struct ContentView: View {
                 guard previewStart != nil else { return }
                 while !Task.isCancelled {
                     previewNow = Date()
-                    if !isPaused && previewNow >= (previewTrack.last?.timestamp ?? .distantPast) {
+                    if !isPaused, let currentTime = effectivePreviewTime,
+                       currentTime >= (previewTrack.last?.timestamp ?? .distantPast) {
                         previewStart = nil
                         message = "本地路线预览完成；未调用系统定位 API。"
                         break
@@ -321,6 +330,9 @@ struct ContentView: View {
                 HStack { Text("圈数"); Spacer(); Text("\(laps)") }
             }.disabled(previewRunning || !closed)
             Toggle("闭合路线", isOn: $closed).disabled(previewRunning)
+                .onChange(of: closed) { _, isClosed in
+                    if !isClosed { laps = 1 }
+                }
             Stepper(value: $delaySeconds, in: 0...300) {
                 HStack { Text("起跑延迟"); Spacer(); Text(delaySeconds == 0 ? "立即" : "\(delaySeconds) 秒") }
             }.disabled(previewRunning)

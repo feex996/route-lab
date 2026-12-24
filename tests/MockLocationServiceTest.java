@@ -139,7 +139,12 @@ public final class MockLocationServiceTest {
         yes(MockLocationService.isRunning() && "route".equals(snapshot().getString("mode")), "fixed command cannot hijack active route");
         yes(snapshot().getString("error").contains("先停止"), "mode conflict has clear feedback");
         action(s,MockLocationService.PAUSE);
-        double pausedDistance=snapshot().getDouble("distanceMeters"); advance(5000);
+        double pausedDistance=snapshot().getDouble("distanceMeters");
+        int notifyAfterPause=s.testNotifications.notifyCount;
+        for (int i=0; i<10; i++) advance(250);
+        yes(s.testNotifications.notifyCount==notifyAfterPause, "paused 250ms ticks do not spam notifications: " + (s.testNotifications.notifyCount - notifyAfterPause));
+        advance(2500);
+        yes(s.testNotifications.notifyCount==notifyAfterPause+1, "paused notification refreshes at 5s interval");
         near(snapshot().getDouble("distanceMeters"),pausedDistance,"route pause preserves distance");
         near(snapshot().getDouble("speedMps"),0,"route pause emits zero speed");
         action(s,MockLocationService.PAUSE); advance(1000);
@@ -147,6 +152,7 @@ public final class MockLocationServiceTest {
         action(s,MockLocationService.STOP); clean(s);
         fixed(s,40,116);
         yes(MockLocationService.isFixedRunning() && snapshot().getLong("runId")>run, "stopped route can switch to fixed with new session");
+        near(snapshot().getDouble("bearingDeg"),0,"fixed session resets stale route bearing");
         action(s,MockLocationService.STOP); clean(s);
         route(s); advance(3600000); clean(s);
         yes(snapshot().getBoolean("finished"), "completed route still removes providers");
@@ -293,9 +299,11 @@ public final class MockLocationServiceTest {
 
         s=service(); fixed(s,30,120); s.testLocations.failRemove="network";
         s.testLocations.failOutput="gps"; advance(250);
-        yes(snapshot().getString("error").contains("gps") && s.testLocations.updates==5,
-                "first provider failure keeps the remaining providers outputting");
+        yes(snapshot().getString("error").contains("gps") && !snapshot().getString("error").contains("[") && s.testLocations.updates==5,
+                "first provider failure keeps the remaining providers outputting with clean formatting");
         s.testLocations.failOutput="network"; advance(250);
+        yes(snapshot().getString("error").contains("gps") && snapshot().getString("error").contains("network"),
+                "sequential partial provider failures preserve earlier failed provider warnings");
         s.testLocations.failOutput="fused"; advance(250);
         yes(!MockLocationService.isRunning() && snapshot().getString("error").contains("均无法输出")
                 && snapshot().getString("error").contains("未能确认"),

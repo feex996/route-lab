@@ -6,7 +6,6 @@ import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.Uri;
 import android.os.SystemClock;
-import org.json.JSONObject;
 
 /**
  * Read-only, one-row view of the simulation output for OTHER apps on this
@@ -60,15 +59,11 @@ public final class RouteStateProvider extends ContentProvider {
 
     @Override public Cursor query(Uri uri, String[] projection, String selection,
                                   String[] selectionArgs, String sortOrder) {
-        JSONObject snapshot = MockLocationService.snapshot();
-        double latitude = finite(snapshot.opt("latitude"));
-        double longitude = finite(snapshot.opt("longitude"));
-        double speed = bounded(snapshot.opt("speedMps"));
-        double bearing = bounded(snapshot.opt("bearingDeg"));
-        // snapshot() only carries lat/lng; bearingDeg may be absent on any build,
-        // and a non-finite bearing must not leak as NaN across the binder.
-        if (Double.isNaN(bearing)) bearing = 0;
-        if (Double.isNaN(speed)) speed = 0;
+        MockLocationService.PositionState state = MockLocationService.positionState();
+        double latitude = Double.isFinite(state.latitude) ? state.latitude : Double.NaN;
+        double longitude = Double.isFinite(state.longitude) ? state.longitude : Double.NaN;
+        double speed = bounded(state.speedMps);
+        double bearing = bounded(state.bearingDeg);
 
         MatrixCursor cursor = new MatrixCursor(COLUMNS, 1);
         cursor.addRow(new Object[]{
@@ -77,8 +72,8 @@ public final class RouteStateProvider extends ContentProvider {
             Double.isNaN(longitude) ? null : longitude,
             speed,
             bearing,
-            snapshot.optLong("runId", 0),
-            snapshot.optBoolean("running", false) ? 1 : 0,
+            state.runId,
+            state.running ? 1 : 0,
             SystemClock.elapsedRealtime(),
         });
         return cursor;
@@ -100,19 +95,8 @@ public final class RouteStateProvider extends ContentProvider {
         throw new UnsupportedOperationException("RouteStateProvider is read-only");
     }
 
-    /** `Double.parseDouble` without throwing: non-numeric and JSON `null` map to NaN. */
-    private static double finite(Object value) {
-        if (value instanceof Number) {
-            double parsed = ((Number) value).doubleValue();
-            return Double.isFinite(parsed) ? parsed : Double.NaN;
-        }
-        return Double.NaN;
-    }
-
-    /** Like [finite] but clamps the result into a physical range instead of NaN. */
-    private static double bounded(Object value) {
-        double parsed = finite(value);
-        if (Double.isNaN(parsed)) return Double.NaN;
-        return Math.max(0, parsed);
+    /** Clamps non-negative physical quantities; non-finite values map to 0 across Binder. */
+    private static double bounded(double value) {
+        return Double.isFinite(value) ? Math.max(0, value) : 0;
     }
 }

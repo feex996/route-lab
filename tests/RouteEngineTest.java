@@ -109,6 +109,23 @@ public final class RouteEngineTest {
         // incoming/outgoing tangent difference (a few degrees, sub-metre).
         near(seamEnd.latitude, seamStart.latitude, 3.2e-6, "deviation stays near-continuous across the lap seam (latitude)");
         near(seamEnd.longitude, seamStart.longitude, 3.2e-6, "deviation stays near-continuous across the lap seam (longitude)");
+        // Multi-lap seam continuity across later laps (1->2, 2->3, 3->4), where lap k
+        // starts on seed(k-1) and ends on seed(k).
+        for (int lap = 1; lap <= 3; lap++) {
+            RouteEngine.Sample prevEnd = loop.sampleDeviated(loop.lengthMeters(), lap);
+            RouteEngine.Sample nextStart = loop.sampleDeviated(0, lap + 1);
+            double gapMeters = RouteEngine.distanceMeters(prevEnd.latitude, prevEnd.longitude, nextStart.latitude, nextStart.longitude);
+            yes(gapMeters < 0.35, "multi-lap seam continuity lap " + lap + "->" + (lap + 1) + ": " + gapMeters + " m");
+            RouteEngine.Sample justBefore = loop.sampleDeviated(loop.lengthMeters() - 1.0, lap);
+            RouteEngine.Sample justAfter = loop.sampleDeviated(1.0, lap + 1);
+            double inHeading = RouteEngine.bearingDegrees(justBefore.latitude, justBefore.longitude, prevEnd.latitude, prevEnd.longitude);
+            double outHeading = RouteEngine.bearingDegrees(nextStart.latitude, nextStart.longitude, justAfter.latitude, justAfter.longitude);
+            double turnDeg = Math.abs(((outHeading - inHeading + 540.0) % 360.0) - 180.0);
+            yes(turnDeg < 12.0, "multi-lap seam slope smooth lap " + lap + "->" + (lap + 1) + ": " + turnDeg + " deg");
+        }
+        double loopFactor = loop.deviationLengthFactor();
+        yes(Double.isFinite(loopFactor) && loopFactor >= 1.0 && loopFactor <= 1.6, "deviationLengthFactor bounded: " + loopFactor);
+        near(loopFactor, loop.deviationLengthFactor(), 0.0, "deviationLengthFactor cached deterministically");
         RouteEngine rightTurn = new RouteEngine(new double[][]{{0,0},{0,east200m},{east200m,east200m}}, false, 4);
         RouteEngine rightTurnCenter = new RouteEngine(new double[][]{{0,0},{0,east200m},{east200m,east200m}}, false, 0);
         double[][] turnCenter = rightTurnCenter.routePoints();

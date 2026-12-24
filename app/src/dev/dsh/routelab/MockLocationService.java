@@ -41,7 +41,8 @@ public final class MockLocationService extends Service {
     private static final long OUTPUT_INTERVAL_MS = 250L;
     private PowerManager powerManager;
     private PowerManager.WakeLock screenWakeLock;
-    private static double measuredFactor = 1.0;
+    private NotificationManager notificationManager;
+    private double measuredFactor = 1.0;
     private static boolean running, paused, finished, waiting;
     private static double distance, elapsed, total, speed, countdown, latitude = Double.NaN, longitude = Double.NaN;
     private static double bearing;
@@ -106,6 +107,27 @@ public final class MockLocationService extends Service {
     public static boolean isRunning() { synchronized (LOCK) { return running; } }
     public static boolean isFixedRunning() { synchronized (LOCK) { return running && "fixed".equals(mode); } }
 
+    static final class PositionState {
+        final boolean running;
+        final long runId;
+        final double latitude, longitude, speedMps, bearingDeg;
+
+        PositionState(boolean running, long runId, double latitude, double longitude, double speedMps, double bearingDeg) {
+            this.running = running;
+            this.runId = runId;
+            this.latitude = latitude;
+            this.longitude = longitude;
+            this.speedMps = speedMps;
+            this.bearingDeg = bearingDeg;
+        }
+    }
+
+    static PositionState positionState() {
+        synchronized (LOCK) {
+            return new PositionState(running, runId, latitude, longitude, speed, bearing);
+        }
+    }
+
     public static JSONObject snapshot() {
         synchronized (LOCK) {
             JSONObject value = new JSONObject();
@@ -168,10 +190,11 @@ public final class MockLocationService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         locations = (LocationManager) getSystemService(LOCATION_SERVICE);
+        notificationManager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         NotificationChannel channel = new NotificationChannel(CHANNEL, "轨迹模拟状态", NotificationManager.IMPORTANCE_LOW);
         channel.setDescription("显示模拟进度，并提供暂停和停止操作");
         channel.setShowBadge(false);
-        ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(channel);
+        notificationManager.createNotificationChannel(channel);
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -274,6 +297,7 @@ public final class MockLocationService extends Service {
         synchronized (LOCK) {
             mode = "fixed"; running = false; paused = false; finished = false;
             distance = 0; elapsed = 0; total = 0; pace = 0; paceVariation = 0; speed = 0;
+            bearing = 0;
             startDelay = 0; countdown = 0; waiting = false;
             latitude = next.latitude; longitude = next.longitude;
             error = ""; notice = "正在保持所选模拟位置；点停止恢复系统定位";
@@ -429,7 +453,7 @@ public final class MockLocationService extends Service {
         double localDistance = complete ? plan.route.lengthMeters() : traveled % plan.route.lengthMeters();
         long lapIndex = Math.max(0L, Math.min((long) plan.laps - 1L, (long) Math.floor(traveled / Math.max(1e-9, plan.route.lengthMeters()))));
         RouteEngine.Sample sample = plan.route.sampleDeviated(localDistance, lapIndex);
-        float outputSpeed = isPaused || pending || complete ? 0 : (float)(paceProfile.speedAt(routeSeconds) * plan.route.deviationLengthFactor());
+        float outputSpeed = isPaused || pending || complete ? 0 : (float)(paceProfile.speedAt(routeSeconds) * measuredFactor);
         outputLocation(sample.latitude, sample.longitude, outputSpeed, (float) sample.bearing);
         synchronized (LOCK) {
             if (waiting != pending) lastNotification = 0;
@@ -477,8 +501,11 @@ public final class MockLocationService extends Service {
                 try { locations.removeTestProvider(provider); }
                 catch (RuntimeException ignored) { }
             }
-            synchronized (LOCK) {
-                error = "定位源 " + failed + " 输出失败，已继续使用其余定位源";
+            if (!installed.isEmpty()) {
+                String summary = "定位源 " + String.join("、", failed) + " 输出失败，已继续使用其余定位源";
+                synchronized (LOCK) {
+                    error = mergeErrors(error, summary);
+                }
             }
         }
         if (installed.isEmpty()) {
@@ -487,8 +514,10 @@ public final class MockLocationService extends Service {
     }
 
     private void updateNotification(long now) {
-        if (lastNotification == 0 || now - lastNotification >= 5000 || isPaused || (waiting && now - lastNotification >= 1000)) {
-            ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(NOTIFICATION_ID, buildNotification());
+        if (lastNotification == 0 || now - lastNotification >= 5000 || (waiting && now - lastNotification >= 1000)) {
+            NotificationManager manager = notificationManager != null
+                ? notificationManager : (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            manager.notify(NOTIFICATION_ID, buildNotification());
             lastNotification = now;
         }
     }

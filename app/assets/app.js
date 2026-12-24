@@ -1,6 +1,8 @@
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
+  const { sin, cos, atan2, asin, sqrt, tanh, floor, hypot, imul, PI } = Math;
+  const DEG2RAD = PI / 180, RAD2DEG = 180 / PI;
   const bridge = window.Android || null;
   const R = 6371008.8;
   const ROUTE_MAX_METERS = 200000;
@@ -11,7 +13,7 @@
   function clearEffectiveGeometry() { geometryMode = 'raw'; sourceOffsetMeters = null; }
   function effectiveMetadata(value) {
     if (!value || value.kind !== 'effective' || value.version !== 1 || typeof value.closed !== 'boolean'
-      || !Number.isInteger(value.sourceOffsetMeters) || value.sourceOffsetMeters < 0 || value.sourceOffsetMeters > 5
+      || !Number.isInteger(value.sourceOffsetMeters) || value.sourceOffsetMeters < 0 || value.sourceOffsetMeters > 10
       || (value.sampled !== undefined && typeof value.sampled !== 'boolean')
       || (value.sourcePointCount !== undefined && (!Number.isInteger(value.sourcePointCount) || value.sourcePointCount < 2 || value.sourcePointCount > 120000))) {
       throw new Error('不支持或无效的 RouteLab 路线标记');
@@ -19,7 +21,9 @@
     return value;
   }
   const editIds = ['locate', 'sample', 'import', 'coordinates', 'closed', 'pace', 'laps', 'pace-variation', 'route-offset', 'start-delay', 'set-start-real', 'pace-faster', 'pace-slower'];
-  let points = [], map = null, routeLayer = null, realMarker = null, movingMarker = null;
+  let points = [], pointsVersion = 0, normalizedPointsVersion = -1, normalizedPointsCache = null;
+  function bumpPoints() { pointsVersion++; normalizedPointsVersion = -1; normalizedPointsCache = null; }
+  let map = null, routeLayer = null, realMarker = null, movingMarker = null;
   let state = {}, saveTimer, starting = false, startTimeout, lastError = '', lastNotice = '';
   let realPosition = null, realSignature = '', requestCenter = false, accuracyCircle = null;
   let probeObservation = '', probeObservationAt = 0;
@@ -93,7 +97,8 @@
   function newRouteFromFixed() {
     if (!fixedEditable() || !fixedTarget || fixedInputDirty) return;
     if (state.running && !samePosition(fixedTarget, state)) return notify('请先更新模拟位置，确认已输出此起点后再画路线。', true);
-    clearEffectiveGeometry(); points = [[fixedTarget.latitude, fixedTarget.longitude]];
+    aligningStart = false;
+    clearEffectiveGeometry(); points = [[fixedTarget.latitude, fixedTarget.longitude]]; bumpPoints();
     virtualStart = { ...fixedTarget }; planningRoute = true; uiMode = 'route';
     clearTimeout(saveTimer); persistDraft(); renderMode(); updateState(state); drawRoute();
     if (map) map.setView(toDisplay(points[0][0], points[0][1]), 17);
@@ -176,6 +181,7 @@
   }
   function selectMode(mode) {
     if (starting || (state.running && (state.mode !== 'fixed' || mode !== 'fixed'))) return;
+    aligningStart = false;
     if (uiMode === 'route' && mode === 'fixed') {
       clearTimeout(saveTimer);
       try {
@@ -196,18 +202,24 @@
   }
 
   function distance(a, b) {
-    const p = Math.PI / 180, dlat = (b[0] - a[0]) * p, dlon = (b[1] - a[1]) * p;
-    const h = Math.sin(dlat / 2) ** 2 + Math.cos(a[0] * p) * Math.cos(b[0] * p) * Math.sin(dlon / 2) ** 2;
-    return 2 * R * Math.atan2(Math.sqrt(Math.min(1, h)), Math.sqrt(Math.max(0, 1 - h)));
+    const dlat = (b[0] - a[0]) * DEG2RAD, dlon = (b[1] - a[1]) * DEG2RAD;
+    const sLat = sin(dlat * 0.5), sLon = sin(dlon * 0.5);
+    const h = sLat * sLat + cos(a[0] * DEG2RAD) * cos(b[0] * DEG2RAD) * sLon * sLon;
+    const clamped = h < 0 ? 0 : h > 1 ? 1 : h;
+    return 2 * R * atan2(sqrt(clamped), sqrt(1 - clamped));
   }
   let routeGeometryKey = '', routeGeometryCache = null, routeMetricsCache = null;
-  function cacheRouteGeometry(signature, path, closed) {
-    const cumulative = [0];
-    for (let i = 1; i < path.length; i++) cumulative.push(cumulative[i - 1] + distance(path[i - 1], path[i]));
+  function cacheRouteGeometry(signature, path, closed, precomputedCumulative = null) {
+    let cumulative = precomputedCumulative;
+    if (!cumulative) {
+      cumulative = [0];
+      for (let i = 1; i < path.length; i++) cumulative.push(cumulative[i - 1] + distance(path[i - 1], path[i]));
+    }
     const length = cumulative[cumulative.length - 1];
-    routeGeometryKey = signature; routeGeometryCache = path; lateralProfiles.clear(); lengthFactorKey = "";
+    routeGeometryKey = signature; routeGeometryCache = path; lateralProfiles.clear(); lengthFactorKey = '';
     routeMetricsCache = {
       path, cumulative, length, closed: !!closed,
+      cumTurn: null, seamTurn: 0,
       seed: path.length >= 2 ? routeSeed(path, !!closed, length) : 0,
       slowCycles: Math.max(1, Math.round(length / 240)),
       midCycles: Math.max(1, Math.round(length / 90)),
@@ -230,22 +242,28 @@
     return interpolateGeo(path[low - 1], path[low], (meters - cumulative[low - 1]) / segment);
   }
   function bearing(a, b) {
-    const p = Math.PI / 180, lat1 = a[0] * p, lat2 = b[0] * p, dlon = (b[1] - a[1]) * p;
-    const angle = Math.atan2(Math.sin(dlon) * Math.cos(lat2), Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dlon)) / p;
+    const lat1 = a[0] * DEG2RAD, lat2 = b[0] * DEG2RAD, dlon = (b[1] - a[1]) * DEG2RAD;
+    const cosLat2 = cos(lat2);
+    const angle = atan2(sin(dlon) * cosLat2, cos(lat1) * sin(lat2) - sin(lat1) * cosLat2 * cos(dlon)) * RAD2DEG;
     return (angle % 360 + 360) % 360;
   }
-  function interpolateGeo(a, b, fraction) {
-    const d = distance(a, b), theta = bearing(a, b) * Math.PI / 180, angular = d * fraction / R, lat1 = a[0] * Math.PI / 180, lon1 = a[1] * Math.PI / 180;
-    const lat = Math.asin(Math.max(-1, Math.min(1, Math.sin(lat1) * Math.cos(angular) + Math.cos(lat1) * Math.sin(angular) * Math.cos(theta))));
-    const lon = lon1 + Math.atan2(Math.sin(theta) * Math.sin(angular) * Math.cos(lat1), Math.cos(angular) - Math.sin(lat1) * Math.sin(lat));
-    return [lat * 180 / Math.PI, ((lon * 180 / Math.PI + 540) % 360) - 180];
+  function interpolateGeo(a, b, fraction, knownDistance = -1) {
+    const d = knownDistance >= 0 ? knownDistance : distance(a, b);
+    const theta = bearing(a, b) * DEG2RAD, angular = d * fraction / R, lat1 = a[0] * DEG2RAD, lon1 = a[1] * DEG2RAD;
+    const sinLat1 = sin(lat1), cosLat1 = cos(lat1), sinAng = sin(angular), cosAng = cos(angular);
+    const sinLat = sinLat1 * cosAng + cosLat1 * sinAng * cos(theta);
+    const lat = asin(sinLat < -1 ? -1 : sinLat > 1 ? 1 : sinLat);
+    const lon = lon1 + atan2(sin(theta) * sinAng * cosLat1, cosAng - sinLat1 * sin(lat));
+    return [lat * RAD2DEG, ((lon * RAD2DEG + 540) % 360) - 180];
   }
   function offsetCoordinate(point, bearingDegrees, meters) {
-    if (Math.abs(meters) < 1e-9) return point.slice();
-    const p = Math.PI / 180, theta = bearingDegrees * p, angular = meters / R, lat1 = point[0] * p, lon1 = point[1] * p;
-    const lat = Math.asin(Math.max(-1, Math.min(1, Math.sin(lat1) * Math.cos(angular) + Math.cos(lat1) * Math.sin(angular) * Math.cos(theta))));
-    const lon = lon1 + Math.atan2(Math.sin(theta) * Math.sin(angular) * Math.cos(lat1), Math.cos(angular) - Math.sin(lat1) * Math.sin(lat));
-    return [lat / p, ((lon / p + 540) % 360) - 180];
+    if (meters > -1e-9 && meters < 1e-9) return point.slice();
+    const theta = bearingDegrees * DEG2RAD, angular = meters / R, lat1 = point[0] * DEG2RAD, lon1 = point[1] * DEG2RAD;
+    const sinLat1 = sin(lat1), cosLat1 = cos(lat1), sinAng = sin(angular), cosAng = cos(angular);
+    const sinLat = sinLat1 * cosAng + cosLat1 * sinAng * cos(theta);
+    const lat = asin(sinLat < -1 ? -1 : sinLat > 1 ? 1 : sinLat);
+    const lon = lon1 + atan2(sin(theta) * sinAng * cosLat1, cosAng - sinLat1 * sin(lat));
+    return [lat * RAD2DEG, ((lon * RAD2DEG + 540) % 360) - 180];
   }
   function localMeters(origin, point) {
     const d = distance(origin, point), theta = bearing(origin, point) * Math.PI / 180;
@@ -379,11 +397,11 @@
   function mixSeed(h, value) { return Math.imul(h ^ value, 0x01000193) | 0; }
   // Deterministic 32-bit integer lattice noise in [-1, 1]; mirrors RouteEngine.latticeNoise.
   function latticeNoise(index, seed) {
-    let v = (Math.imul(index | 0, 0x9E3779B1) ^ seed) | 0;
+    let v = (imul(index | 0, 0x9E3779B1) ^ seed) | 0;
     v = (v ^ (v >>> 16)) | 0;
-    v = Math.imul(v, 0x85EBCA6B) | 0;
+    v = imul(v, 0x85EBCA6B) | 0;
     v = (v ^ (v >>> 13)) | 0;
-    v = Math.imul(v, 0xC2B2AE35) | 0;
+    v = imul(v, 0xC2B2AE35) | 0;
     v = (v ^ (v >>> 16)) | 0;
     return ((v & 0x7FFFFFFF) / 0x7FFFFFFF) * 2 - 1;
   }
@@ -393,183 +411,316 @@
   function smoothPath(path, closed) {
     if (path.length < 3) return path.map(p => p.slice());
     const loops = closed && distance(path[0], path[path.length - 1]) <= ROUTE_POINT_EPSILON_METERS;
-    const points = loops ? path.slice(0, -1) : path.map(p => p.slice());
-    if (points.length < 3) return path.map(p => p.slice());
-    const n = points.length;
-    const wrap = i => loops ? ((i % n) + n) % n : Math.max(0, Math.min(n - 1, i));
-    let current = points;
+    const n = loops ? path.length - 1 : path.length;
+    if (n < 3) return path.map(p => p.slice());
+    let current = new Array(n);
+    for (let i = 0; i < n; i++) current[i] = path[i].slice();
     for (let pass = 0; pass < 2; pass++) {
-      current = current.map((point, i) => {
-        if (!loops && (i === 0 || i === n - 1)) return point.slice();
-        const before = current[wrap(i - 1)], after = current[wrap(i + 1)];
-        const target = [0.25 * before[0] + 0.5 * point[0] + 0.25 * after[0],
-                        0.25 * before[1] + 0.5 * point[1] + 0.25 * after[1]];
+      const next = new Array(n);
+      const spacing = loops ? (distance(current[0], current[1]) || 1) : 0;
+      for (let i = 0; i < n; i++) {
+        const point = current[i];
+        if (!loops && (i === 0 || i === n - 1)) { next[i] = point.slice(); continue; }
+        const before = current[i === 0 ? (loops ? n - 1 : 0) : i - 1];
+        const after = current[i === n - 1 ? (loops ? 0 : n - 1) : i + 1];
+        const tLat = 0.25 * before[0] + 0.5 * point[0] + 0.25 * after[0];
+        const tLng = 0.25 * before[1] + 0.5 * point[1] + 0.25 * after[1];
+        const target = [tLat, tLng];
         // Limit how far a point may move so genuine features (a hairpin, a start
         // point) survive: only the small per-waypoint kinks are ironed out.
         const shift = distance(point, target);
-        if (shift <= 1e-9) return target;
+        if (shift <= 1e-9) { next[i] = target; continue; }
         // Leave the seam untouched: the rounded seam already has a continuous
         // tangent, and averaging across it would fold the loop into a kink.
         let weight = 1;
         if (loops) {
-          const back = Math.min(i, n - i) * (distance(current[0], current[1]) || 1);
-          weight = Math.min(1, back / 3);
+          const edge = i < n - i ? i : n - i;
+          const w = edge * spacing / 3;
+          weight = w < 1 ? w : 1;
         }
-        const move = Math.min(0.3, shift) * weight;
-        return move <= 1e-9 ? point.slice() : interpolateGeo(point, target, move / shift);
-      });
+        const move = (shift < 0.3 ? shift : 0.3) * weight;
+        if (move <= 1e-9) { next[i] = point.slice(); continue; }
+        const ratio = move / shift;
+        const dLng = tLng - point[1];
+        // For sub-meter shifts away from the antimeridian, linear interpolation matches great-circle to < 1e-11 m.
+        next[i] = (dLng > -180 && dLng < 180)
+          ? [point[0] + (tLat - point[0]) * ratio, point[1] + dLng * ratio]
+          : interpolateGeo(point, target, ratio, shift);
+      }
+      current = next;
     }
-    const result = current.map(p => p.slice());
-    if (loops) {
-      // Keep the requested start exactly where the user put it without breaking the
-      // seam tangent: translate the whole smoothed loop instead of pinning one point.
-      const deltaLat = path[0][0] - result[0][0], deltaLng = path[0][1] - result[0][1];
-      for (const point of result) { point[0] += deltaLat; point[1] += deltaLng; }
-      result.push(result[0].slice());
-    }
+    if (!loops) return current;
+    // Keep the requested start exactly where the user put it without breaking the
+    // seam tangent: translate the whole smoothed loop instead of pinning one point.
+    const deltaLat = path[0][0] - current[0][0], deltaLng = path[0][1] - current[0][1];
+    const result = new Array(n + 1);
+    for (let i = 0; i < n; i++) result[i] = [current[i][0] + deltaLat, current[i][1] + deltaLng];
+    result[n] = result[0].slice();
     return result;
   }
-  function resamplePath(path, closed, stepMeters) {
-    if (path.length < 2) return path.map(p => p.slice());
-    const out = [path[0].slice()];
-    let carry = 0;
-    for (let i = 0; i + 1 < path.length; i++) {
-      const a = path[i], b = path[i + 1];
-      const length = distance(a, b);
-      if (!(length > 1e-6)) continue;
-      let travelled = carry;
-      while (travelled + stepMeters <= length) {
-        travelled += stepMeters;
-        out.push(interpolateGeo(a, b, travelled / length));
+  function ensureTurnTable(cache) {
+    if (cache.cumTurn) return;
+    const path = cache.path, segCount = path.length - 1;
+    const bearings = new Float64Array(segCount);
+    for (let i = 0; i < segCount; i++) bearings[i] = bearing(path[i], path[i + 1]);
+    const turns = new Float64Array(path.length);
+    for (let i = 1; i < segCount; i++) {
+      turns[i] = turns[i - 1] + (((bearings[i] - bearings[i - 1] + 540) % 360) - 180);
+    }
+    if (segCount > 0) turns[segCount] = turns[segCount - 1];
+    cache.seamTurn = (cache.closed && segCount > 0) ? (((bearings[0] - bearings[segCount - 1] + 540) % 360) - 180) : 0;
+    cache.cumTurn = turns;
+  }
+  function segmentAt(cache, dist, hint = -1) {
+    const cum = cache.cumulative, maxSeg = cache.path.length - 2;
+    if (maxSeg <= 0 || dist <= 0) return 0;
+    if (dist >= cache.length) return maxSeg;
+    if (hint >= 0) {
+      let seg = hint > maxSeg ? maxSeg : hint;
+      if (cum[seg] <= dist && dist < cum[seg + 1]) return seg;
+      if (dist >= cum[seg + 1]) {
+        while (seg < maxSeg && cum[seg + 1] <= dist) seg++;
+        return seg;
       }
-      carry = travelled - length;
-      if (carry < 0) carry = 0;
     }
-    const last = path[path.length - 1];
-    if (distance(out[out.length - 1], last) > 1e-6) out.push(last.slice());
-    if (closed && out.length > 2) {
-      // Drop a short trailing stub; otherwise the final step is a fraction of the
-      // sampling interval and reads as a kink at the seam.
-      while (out.length > 3 && distance(out[out.length - 1], path[0]) < stepMeters * 0.5) out.pop();
-      out[out.length - 1] = path[0].slice();
+    let low = 0, high = maxSeg;
+    while (low < high) {
+      const mid = (low + high + 1) >>> 1;
+      if (cum[mid] <= dist) low = mid; else high = mid - 1;
     }
-    return out;
+    return low;
+  }
+  function turnDegrees(cache, seg1, seg2, wrapped) {
+    const turns = cache.cumTurn;
+    if (!wrapped) return turns[seg2] - turns[seg1];
+    const lastSeg = cache.path.length - 2;
+    return (turns[lastSeg] - turns[seg1]) + cache.seamTurn + turns[seg2];
+  }
+  function samplePointAt(meters, segHint = -1) {
+    const cache = routeMetricsCache;
+    const d = meters < 0 ? 0 : meters > cache.length ? cache.length : meters;
+    const seg = segmentAt(cache, d, segHint);
+    const a = cache.path[seg], b = cache.path[seg + 1];
+    const segment = cache.cumulative[seg + 1] - cache.cumulative[seg];
+    const rawFrac = segment <= 0 ? 0 : (d - cache.cumulative[seg]) / segment;
+    const fraction = rawFrac < 0 ? 0 : rawFrac > 1 ? 1 : rawFrac;
+    if (fraction <= 0) return a.slice();
+    if (fraction >= 1) return b.slice();
+    return interpolateGeo(a, b, fraction, segment);
   }
   function samplePathAt(meters) {
     const cache = routeMetricsCache;
-    const d = Math.max(0, Math.min(cache.length, meters));
-    let low = 0, high = cache.cumulative.length - 1;
-    while (low < high) { const mid = (low + high) >>> 1; if (cache.cumulative[mid] < d) low = mid + 1; else high = mid; }
-    let end = low < cache.cumulative.length && cache.cumulative[low] === d ? low + 1 : low;
-    end = Math.max(1, Math.min(cache.path.length - 1, end));
-    const a = cache.path[end - 1], b = cache.path[end];
-    const segment = cache.cumulative[end] - cache.cumulative[end - 1];
-    const fraction = Math.max(0, Math.min(1, (d - cache.cumulative[end - 1]) / segment));
+    const d = meters < 0 ? 0 : meters > cache.length ? cache.length : meters;
+    const seg = segmentAt(cache, d, -1);
+    const a = cache.path[seg], b = cache.path[seg + 1];
+    const segment = cache.cumulative[seg + 1] - cache.cumulative[seg];
+    const rawFrac = segment <= 0 ? 0 : (d - cache.cumulative[seg]) / segment;
+    const fraction = rawFrac < 0 ? 0 : rawFrac > 1 ? 1 : rawFrac;
     if (fraction <= 0) return { point: a.slice(), bearing: bearing(a, b) };
     if (fraction >= 1) return { point: b.slice(), bearing: bearing(a, b) };
-    const p = interpolateGeo(a, b, fraction);
+    const p = interpolateGeo(a, b, fraction, segment);
     return { point: p, bearing: bearing(p, b) };
   }
-  function cornerRatioFor(meters) {
-    // Turn strength from many short chords instead of one wide bearing difference:
-    // a single chord across the closed seam wraps by +/-180 degrees and made the
-    // lateral offset flip, which receivers drew as a blunt corner in the trail.
-    const cache = routeMetricsCache, half = 20, steps = 6;
-    const wrap = along => {
-      if (cache.closed) { const wrapped = along % cache.length; return wrapped < 0 ? wrapped + cache.length : wrapped; }
-      return Math.max(0, Math.min(cache.length, along));
-    };
-    const points = [];
-    for (let i = -steps; i <= steps; i++) points.push(samplePathAt(wrap(meters + half * i / steps)).point);
-    let total = 0, length = 0, previousHeading = null;
-    for (let i = 1; i < points.length; i++) {
-      const step = distance(points[i - 1], points[i]);
-      if (step < 0.05) continue;
-      const heading = bearing(points[i - 1], points[i]);
-      if (previousHeading !== null) {
-        // Unwrap each step locally so the running sum never jumps by 360 degrees.
-        total += ((heading - previousHeading + 540) % 360) - 180;
-        length += step;
-      }
-      previousHeading = heading;
-    }
-    if (length < 1e-6) return 0;
-    const turnRate = total / length;
+  function cornerRatioFromTurn(turnDeg, windowMeters) {
+    if (windowMeters < 1e-6) return 0;
+    const turnRate = turnDeg / windowMeters;
     const raw = -turnRate * 0.30;
-    return 0.65 * Math.tanh(raw / 0.65);
+    const ratio = 0.65 * tanh(raw / 0.65);
+    const magnitude = turnDeg < 0 ? -turnDeg : turnDeg;
+    const softening = magnitude <= 90 ? 1 : magnitude >= 150 ? 0 : (150 - magnitude) / 60;
+    return ratio * softening;
+  }
+  function wrapAlongCache(cache, along) {
+    const len = cache.length;
+    if (cache.closed) { const wrapped = along % len; return wrapped < 0 ? wrapped + len : wrapped; }
+    return along < 0 ? 0 : along > len ? len : along;
   }
   // Lateral offset as a band-limited profile: the raw terms can swing sideways faster
   // than the runner moves forward, which turns into a cusp (a blunt corner or even a
   // hairpin in the trail). The profile is smoothed until its slope is below
   // MAX_LATERAL_SLOPE, so the walked line can never double back.
   const MAX_LATERAL_SLOPE = 0.15;
+  const SMOOTH_PASSES = 64;
   const lateralProfiles = new Map();
   function lateralProfile(amplitude, lapIndex) {
     const cache = routeMetricsCache;
     const key = routeGeometryKey + '#' + amplitude + '#' + lapIndex;
     const cached = lateralProfiles.get(key);
     if (cached) return cached;
+    ensureTurnTable(cache);
     const stepMeters = 0.5;
-    const count = Math.max(16, Math.round(cache.length / stepMeters));
-    const ds = cache.length / count;
-    const values = new Float64Array(count + 1);
-    const lap = Math.max(0, lapIndex);
-    const current = (cache.seed ^ Math.imul((lap + 1) | 0, 0x9E3779B1)) | 0;
-    const previous = (cache.seed ^ Math.imul(lap | 0, 0x9E3779B1)) | 0;
-    for (let i = 0; i <= count; i++) {
-      const along = ds * i, x = Math.max(0, Math.min(1, along / cache.length));
-      const envelope = cache.closed ? 1 : Math.sin(Math.PI * x) ** 2;
-      let phaseSlow, phaseMid, phaseFine;
-      if (lap === 0 || !cache.closed || x >= cache.wanderBlend) {
-        phaseSlow = latticeNoise(11, current) * Math.PI;
-        phaseMid = latticeNoise(23, current) * Math.PI;
-        phaseFine = latticeNoise(37, current) * Math.PI;
-      } else {
-        const t = x / cache.wanderBlend, smooth = t * t * (3 - 2 * t);
-        phaseSlow = (latticeNoise(11, previous) * (1 - smooth) + latticeNoise(11, current) * smooth) * Math.PI;
-        phaseMid = (latticeNoise(23, previous) * (1 - smooth) + latticeNoise(23, current) * smooth) * Math.PI;
-        phaseFine = (latticeNoise(37, previous) * (1 - smooth) + latticeNoise(37, current) * smooth) * Math.PI;
+    const len = cache.length, isClosed = cache.closed;
+    const count = Math.max(16, Math.round(len / stepMeters));
+    const ds = len / count, invLen = len > 0 ? 1 / len : 0;
+    const lap = lapIndex > 0 ? lapIndex : 0;
+    const current = (cache.seed ^ imul((lap + 1) | 0, 0x9E3779B1)) | 0;
+    const previous = (cache.seed ^ imul(lap | 0, 0x9E3779B1)) | 0;
+    const seedJitter = (cache.seed ^ 0x68BC21EB) | 0;
+    const pSlowCur = latticeNoise(11, current) * PI;
+    const pMidCur = latticeNoise(23, current) * PI;
+    const pFineCur = latticeNoise(37, current) * PI;
+    const pSlowPrev = latticeNoise(11, previous) * PI;
+    const pMidPrev = latticeNoise(23, previous) * PI;
+    const pFinePrev = latticeNoise(37, previous) * PI;
+    const blendLap = isClosed && lap > 0;
+    const pad = blendLap ? (SMOOTH_PASSES < count ? SMOOTH_PASSES : count) : 0;
+    let values = new Float64Array(count + 1 + 2 * pad);
+    const cornerProbe = isClosed ? (20 < len * 0.49 ? 20 : len * 0.49) : 20;
+    const curvProbe = isClosed ? (2 < len * 0.49 ? 2 : len * 0.49) : 2;
+    const twoPiSlow = 2 * PI * cache.slowCycles;
+    const twoPiMid = 2 * PI * cache.midCycles;
+    const twoPiFine = 2 * PI * cache.fineCycles;
+    const lattices = cache.jitterLattices, wanderBlend = cache.wanderBlend;
+    const evalRaw = (along, corner, cap, jitter, envelope, useBlend, ps, pm, pf) => {
+      let x = along * invLen;
+      if (x < 0) x = 0; else if (x > 1) x = 1;
+      let phaseSlow = ps, phaseMid = pm, phaseFine = pf;
+      if (useBlend && x < wanderBlend) {
+        const t = x / wanderBlend, smooth = t * t * (3 - 2 * t), oneMinus = 1 - smooth;
+        phaseSlow = pSlowPrev * oneMinus + pSlowCur * smooth;
+        phaseMid = pMidPrev * oneMinus + pMidCur * smooth;
+        phaseFine = pFinePrev * oneMinus + pFineCur * smooth;
       }
-      const wave = (0.50 * Math.sin(2 * Math.PI * cache.slowCycles * x + phaseSlow)
-        + 0.35 * Math.sin(2 * Math.PI * cache.midCycles * x + phaseMid)
-        + 0.15 * Math.sin(2 * Math.PI * cache.fineCycles * x + phaseFine)) * envelope;
-      const corner = cornerRatioFor(along);
-      const seedJitter = (cache.seed ^ 0x68BC21EB) | 0;
-      const js = x * cache.jitterLattices, k = Math.floor(js), fraction = js - k;
-      const latticeIndex = ((k % cache.jitterLattices) + cache.jitterLattices) % cache.jitterLattices;
-      const noiseA = latticeNoise(latticeIndex, seedJitter), noiseB = latticeNoise((latticeIndex + 1) % cache.jitterLattices, seedJitter);
-      const jitter = (noiseA + (noiseB - noiseA) * (fraction * fraction * (3 - 2 * fraction))) * envelope;
-      // A large sideways offset cannot be followed through a tight bend: the point
-      // would have to move backwards, which is the cusp seen as a blunt corner.
-      // Cap the offset by the local curvature radius.
-      const wrapA = along => {
-        if (cache.closed) { const w = along % cache.length; return w < 0 ? w + cache.length : w; }
-        return Math.max(0, Math.min(cache.length, along));
-      };
-      const behind = samplePathAt(wrapA(along - 2)).point, aheadPoint = samplePathAt(wrapA(along + 2)).point;
-      const centrePoint = samplePathAt(along).point;
-      const turnRad = Math.abs(((bearing(centrePoint, aheadPoint) - bearing(behind, centrePoint) + 540) % 360) - 180) * Math.PI / 180 / 2;
-      const curvature = turnRad;
-      const cap = curvature > 1e-4 ? Math.min(amplitude, 0.35 / curvature) : amplitude;
+      const wave = (0.50 * sin(twoPiSlow * x + phaseSlow)
+        + 0.35 * sin(twoPiMid * x + phaseMid)
+        + 0.15 * sin(twoPiFine * x + phaseFine)) * envelope;
       const raw = amplitude * wave + amplitude * corner + 0.06 * amplitude * jitter;
-      values[i] = Math.max(-cap, Math.min(cap, raw));
+      return raw < -cap ? -cap : raw > cap ? cap : raw;
+    };
+    let cBackHint = 0, cAheadHint = 0, kBackHint = 0, kAheadHint = 0, worst = 0;
+    const cum = cache.cumulative, maxSeg = cache.path.length - 2;
+    for (let i = 0; i <= count; i++) {
+      const along = ds * i;
+      let x = along * invLen; if (x > 1) x = 1;
+      let envelope = 1;
+      if (!isClosed) { const sx = sin(PI * x); envelope = sx * sx; }
+
+      let cBack = along - cornerProbe, cAhead = along + cornerProbe;
+      const cWrapped = isClosed && (cBack < 0 || cAhead >= len);
+      if (isClosed) {
+        if (cBack < 0) cBack += len;
+        if (cAhead >= len) cAhead -= len;
+      } else {
+        if (cBack < 0) cBack = 0;
+        if (cAhead > len) cAhead = len;
+      }
+      if (cBackHint <= maxSeg && cum[cBackHint] <= cBack && cBack < cum[cBackHint + 1]) { /* hit */ }
+      else cBackHint = segmentAt(cache, cBack, cBackHint);
+      if (cAheadHint <= maxSeg && cum[cAheadHint] <= cAhead && cAhead < cum[cAheadHint + 1]) { /* hit */ }
+      else cAheadHint = segmentAt(cache, cAhead, cAheadHint);
+      const cSpan = isClosed ? 2 * cornerProbe : (cAhead - cBack > 1e-6 ? cAhead - cBack : 1e-6);
+      const corner = cornerRatioFromTurn(turnDegrees(cache, cBackHint, cAheadHint, cWrapped), cSpan);
+
+      let kBack = along - curvProbe, kAhead = along + curvProbe;
+      const kWrapped = isClosed && (kBack < 0 || kAhead >= len);
+      if (isClosed) {
+        if (kBack < 0) kBack += len;
+        if (kAhead >= len) kAhead -= len;
+      } else {
+        if (kBack < 0) kBack = 0;
+        if (kAhead > len) kAhead = len;
+      }
+      if (kBackHint <= maxSeg && cum[kBackHint] <= kBack && kBack < cum[kBackHint + 1]) { /* hit */ }
+      else kBackHint = segmentAt(cache, kBack, kBackHint);
+      if (kAheadHint <= maxSeg && cum[kAheadHint] <= kAhead && kAhead < cum[kAheadHint + 1]) { /* hit */ }
+      else kAheadHint = segmentAt(cache, kAhead, kAheadHint);
+      const kSpan = isClosed ? 2 * curvProbe : (kAhead - kBack > 1e-6 ? kAhead - kBack : 1e-6);
+      const kTurn = turnDegrees(cache, kBackHint, kAheadHint, kWrapped);
+      const curvature = (kTurn < 0 ? -kTurn : kTurn) * DEG2RAD / kSpan;
+      let cap = amplitude;
+      if (curvature > 1e-4) { const cCap = 0.35 / curvature; if (cCap < cap) cap = cCap; }
+
+      const js = x * lattices, k = floor(js), fraction = js - k;
+      const latticeIndex = ((k % lattices) + lattices) % lattices;
+      const noiseA = latticeNoise(latticeIndex, seedJitter), noiseB = latticeNoise((latticeIndex + 1) % lattices, seedJitter);
+      const jitter = (noiseA + (noiseB - noiseA) * (fraction * fraction * (3 - 2 * fraction))) * envelope;
+
+      const val = evalRaw(along, corner, cap, jitter, envelope, blendLap, pSlowCur, pMidCur, pFineCur);
+      values[pad + i] = val;
+      if (i > 0) {
+        const diff = val - values[pad + i - 1];
+        const ad = diff < 0 ? -diff : diff;
+        if (ad > worst) worst = ad;
+      }
+    }
+    if (blendLap) {
+      for (let g = 1; g <= pad; g++) {
+        const leftAlong = ds * (count - g), leftX = leftAlong * invLen;
+        const lcBack = wrapAlongCache(cache, leftAlong - cornerProbe), lcAhead = wrapAlongCache(cache, leftAlong + cornerProbe);
+        const lcWrap = leftAlong - cornerProbe < 0 || leftAlong + cornerProbe >= len;
+        const lCorner = cornerRatioFromTurn(turnDegrees(cache, segmentAt(cache, lcBack, -1), segmentAt(cache, lcAhead, -1), lcWrap), 2 * cornerProbe);
+        const lkBack = wrapAlongCache(cache, leftAlong - curvProbe), lkAhead = wrapAlongCache(cache, leftAlong + curvProbe);
+        const lkWrap = leftAlong - curvProbe < 0 || leftAlong + curvProbe >= len;
+        const lTurn = turnDegrees(cache, segmentAt(cache, lkBack, -1), segmentAt(cache, lkAhead, -1), lkWrap);
+        const lCurv = (lTurn < 0 ? -lTurn : lTurn) * DEG2RAD / (2 * curvProbe);
+        const lCap = lCurv > 1e-4 && (0.35 / lCurv) < amplitude ? 0.35 / lCurv : amplitude;
+        const ljs = leftX * lattices, lk = floor(ljs), lfrac = ljs - lk;
+        const lLat = ((lk % lattices) + lattices) % lattices;
+        const lJitter = latticeNoise(lLat, seedJitter) + (latticeNoise((lLat + 1) % lattices, seedJitter) - latticeNoise(lLat, seedJitter)) * (lfrac * lfrac * (3 - 2 * lfrac));
+        values[pad - g] = evalRaw(leftAlong, lCorner, lCap, lJitter, 1, false, pSlowPrev, pMidPrev, pFinePrev);
+
+        const rightAlong = ds * g, rightX = rightAlong * invLen;
+        const rcBack = wrapAlongCache(cache, rightAlong - cornerProbe), rcAhead = wrapAlongCache(cache, rightAlong + cornerProbe);
+        const rcWrap = rightAlong - cornerProbe < 0 || rightAlong + cornerProbe >= len;
+        const rCorner = cornerRatioFromTurn(turnDegrees(cache, segmentAt(cache, rcBack, -1), segmentAt(cache, rcAhead, -1), rcWrap), 2 * cornerProbe);
+        const rkBack = wrapAlongCache(cache, rightAlong - curvProbe), rkAhead = wrapAlongCache(cache, rightAlong + curvProbe);
+        const rkWrap = rightAlong - curvProbe < 0 || rightAlong + curvProbe >= len;
+        const rTurn = turnDegrees(cache, segmentAt(cache, rkBack, -1), segmentAt(cache, rkAhead, -1), rkWrap);
+        const rCurv = (rTurn < 0 ? -rTurn : rTurn) * DEG2RAD / (2 * curvProbe);
+        const rCap = rCurv > 1e-4 && (0.35 / rCurv) < amplitude ? 0.35 / rCurv : amplitude;
+        const rjs = rightX * lattices, rk = floor(rjs), rfrac = rjs - rk;
+        const rLat = ((rk % lattices) + lattices) % lattices;
+        const rJitter = latticeNoise(rLat, seedJitter) + (latticeNoise((rLat + 1) % lattices, seedJitter) - latticeNoise(rLat, seedJitter)) * (rfrac * rfrac * (3 - 2 * rfrac));
+        values[pad + count + g] = evalRaw(rightAlong, rCorner, rCap, rJitter, 1, false, pSlowCur, pMidCur, pFineCur);
+      }
+      const d0 = values[pad] - values[pad - 1], d1 = values[pad + count + 1] - values[pad + count];
+      const ad0 = d0 < 0 ? -d0 : d0, ad1 = d1 < 0 ? -d1 : d1;
+      if (ad0 > worst) worst = ad0;
+      if (ad1 > worst) worst = ad1;
     }
     const limit = MAX_LATERAL_SLOPE * ds;
-    for (let pass = 0; pass < 64; pass++) {
-      let worst = 0;
-      for (let i = 1; i <= count; i++) worst = Math.max(worst, Math.abs(values[i] - values[i - 1]));
-      if (worst <= limit) break;
-      const smoothed = new Float64Array(count + 1);
-      for (let i = 0; i <= count; i++) {
-        if (!cache.closed && (i === 0 || i === count)) { smoothed[i] = values[i]; continue; }
-        const before = values[i === 0 ? count - 1 : i - 1];
-        const after = values[i === count ? 1 : i + 1];
-        smoothed[i] = 0.25 * before + 0.5 * values[i] + 0.25 * after;
+    if (worst > limit) {
+      const totalLen = values.length, endCheck = pad + count;
+      let scratch = new Float64Array(totalLen);
+      for (let pass = 0; pass < SMOOTH_PASSES; pass++) {
+        let nextWorst = 0;
+        if (isClosed && !blendLap) {
+          scratch[0] = 0.25 * values[count - 1] + 0.5 * values[0] + 0.25 * values[1];
+          for (let i = 1; i < count; i++) {
+            const s = 0.25 * values[i - 1] + 0.5 * values[i] + 0.25 * values[i + 1];
+            scratch[i] = s;
+            const d = s - scratch[i - 1];
+            const ad = d < 0 ? -d : d;
+            if (ad > nextWorst) nextWorst = ad;
+          }
+          scratch[count] = scratch[0];
+          const dc = scratch[count] - scratch[count - 1];
+          const adc = dc < 0 ? -dc : dc;
+          if (adc > nextWorst) nextWorst = adc;
+        } else {
+          scratch[0] = values[0];
+          scratch[totalLen - 1] = values[totalLen - 1];
+          for (let i = 1; i < totalLen - 1; i++) {
+            const s = 0.25 * values[i - 1] + 0.5 * values[i] + 0.25 * values[i + 1];
+            scratch[i] = s;
+            if (i >= pad && i <= endCheck) {
+              const d = s - scratch[i - 1];
+              const ad = d < 0 ? -d : d;
+              if (ad > nextWorst) nextWorst = ad;
+            }
+          }
+          if (pad === 0) {
+            const dc = scratch[count] - scratch[count - 1];
+            const adc = dc < 0 ? -dc : dc;
+            if (adc > nextWorst) nextWorst = adc;
+          }
+        }
+        const swap = values; values = scratch; scratch = swap;
+        if (nextWorst <= limit) break;
       }
-      if (cache.closed) smoothed[count] = smoothed[0];
-      values.set(smoothed);
     }
-    lateralProfiles.set(key, values);
+    const result = pad === 0 ? values : values.slice(pad, pad + count + 1);
+    lateralProfiles.set(key, result);
     // The route allows 100 laps and each half-meter Float64 profile may be
     // large. Retain only this lap and its neighbors instead of growing without
     // bound for the duration of a long session.
@@ -578,29 +729,26 @@
       const cachedLap = Number(cachedKey.slice(marker + 1));
       if (!cachedKey.startsWith(routeGeometryKey + '#' + amplitude + '#') || Math.abs(cachedLap - lap) > 1) lateralProfiles.delete(cachedKey);
     }
-    return values;
+    return result;
   }
   function lateralAt(meters, lapIndex, amplitude) {
     const cache = routeMetricsCache;
     const values = lateralProfile(amplitude, lapIndex);
     const count = values.length - 1, ds = cache.length / count;
-    const position = Math.max(0, Math.min(cache.length, cache.closed ? meters % cache.length : meters)) / ds;
-    const index = Math.min(count - 1, Math.floor(position));
+    const along = Math.max(0, Math.min(cache.length, meters));
+    const position = Math.min(count - 1e-9, along / ds);
+    const index = Math.floor(position);
     const fraction = position - index;
     return values[index] + (values[index + 1] - values[index]) * fraction;
   }
   function deviatedCoordinateAt(meters, lapIndex, amplitude) {
     const cache = routeMetricsCache;
-    const center = samplePathAt(meters);
-    if (!(amplitude > 0) || cache.path.length < 2) return center.point;
+    const center = samplePointAt(meters);
+    if (!(amplitude > 0) || cache.path.length < 2) return center;
     const lateral = lateralAt(meters, lapIndex, amplitude);
-    if (Math.abs(lateral) < 1e-9) return center.point;
-    const wrapAlong = along => {
-      if (cache.closed) { const wrapped = along % cache.length; return wrapped < 0 ? wrapped + cache.length : wrapped; }
-      return Math.max(0, Math.min(cache.length, along));
-    };
-    const tangent = bearing(samplePathAt(wrapAlong(meters - 5)).point, samplePathAt(wrapAlong(meters + 5)).point);
-    return offsetCoordinate(center.point, tangent - 90, lateral);
+    if (Math.abs(lateral) < 1e-9) return center;
+    const tangent = bearing(samplePointAt(wrapAlongCache(cache, meters - 5)), samplePointAt(wrapAlongCache(cache, meters + 5)));
+    return offsetCoordinate(center, tangent - 90, lateral);
   }
   let lengthFactorKey = '', lengthFactorValue = 1;
   function deviationLengthFactor(amplitude) {
@@ -610,10 +758,25 @@
     const key = routeGeometryKey + '#' + amplitude;
     if (key === lengthFactorKey) return lengthFactorValue;
     const cache = routeMetricsCache;
+    const values = lateralProfile(amplitude, 0);
+    const count = values.length - 1, ds = cache.length / count;
     const steps = Math.max(32, Math.min(20000, Math.ceil(cache.length / 0.5)));
-    let measured = 0, previous = null;
+    let measured = 0, previous = null, centerHint = 0, backHint = 0, aheadHint = 0;
     for (let i = 0; i <= steps; i++) {
-      const point = deviatedCoordinateAt(cache.length * i / steps, 0, amplitude);
+      const along = cache.length * i / steps;
+      centerHint = segmentAt(cache, along, centerHint);
+      let point = samplePointAt(along, centerHint);
+      const pos = Math.min(count - 1e-9, along / ds);
+      const idx = Math.floor(pos);
+      const lateral = values[idx] + (values[idx + 1] - values[idx]) * (pos - idx);
+      if (Math.abs(lateral) >= 1e-9) {
+        const backDist = wrapAlongCache(cache, along - 5);
+        const aheadDist = wrapAlongCache(cache, along + 5);
+        backHint = segmentAt(cache, backDist, backHint);
+        aheadHint = segmentAt(cache, aheadDist, aheadHint);
+        const tangent = bearing(samplePointAt(backDist, backHint), samplePointAt(aheadDist, aheadHint));
+        point = offsetCoordinate(point, tangent - 90, lateral);
+      }
       if (previous) measured += distance(previous, point);
       previous = point;
     }
@@ -623,20 +786,28 @@
     return lengthFactorValue;
   }
   function pathFor(plan) {
-    const signature = JSON.stringify([plan.points, plan.closed, plan.geometryMode || 'raw']);
+    const mode = plan.geometryMode || 'raw';
+    const isCurrent = plan.points === points || (normalizedPointsCache && plan.points === normalizedPointsCache);
+    const signature = isCurrent
+      ? 'v:' + pointsVersion + '|' + Boolean(plan.closed) + '|' + mode
+      : (plan._geomKey || (plan._geomKey = JSON.stringify([plan.points, plan.closed, mode])));
     if (signature === routeGeometryKey && routeGeometryCache) return routeGeometryCache;
     let path = removeAdjacentDuplicates(plan.points.map(p => p.slice()), false);
     if (path.length < 2) return cacheRouteGeometry(signature, path, plan.closed);
     if (plan.closed && distance(path[0], path[path.length - 1]) > ROUTE_POINT_EPSILON_METERS) path.push(path[0].slice());
-    const rawLength = routeLength(path);
+    const rawCum = [0];
+    for (let i = 1; i < path.length; i++) rawCum.push(rawCum[i - 1] + distance(path[i - 1], path[i]));
+    const rawLength = rawCum[rawCum.length - 1];
     if (!Number.isFinite(rawLength) || rawLength > ROUTE_MAX_METERS) throw new Error('单圈路线需在 20 米至 200 公里之间');
-    if (plan.geometryMode === 'effective') return cacheRouteGeometry(signature, path, plan.closed);
+    if (mode === 'effective') return cacheRouteGeometry(signature, path, plan.closed, rawCum);
     const rounded = roundedPath(path, !!plan.closed), roundedLength = routeLength(rounded);
     if (!Number.isFinite(roundedLength) || roundedLength <= 0 || roundedLength > ROUTE_MAX_METERS) throw new Error('单圈路线需在 20 米至 200 公里之间');
     const smooth = smoothPath(rounded, !!plan.closed);
-    const smoothLength = routeLength(smooth);
+    const smoothCum = [0];
+    for (let i = 1; i < smooth.length; i++) smoothCum.push(smoothCum[i - 1] + distance(smooth[i - 1], smooth[i]));
+    const smoothLength = smoothCum[smoothCum.length - 1];
     if (!Number.isFinite(smoothLength) || smoothLength <= 0 || smoothLength > ROUTE_MAX_METERS) throw new Error('单圈路线需在 20 米至 200 公里之间');
-    return cacheRouteGeometry(signature, smooth, plan.closed);
+    return cacheRouteGeometry(signature, smooth, plan.closed, smoothCum);
   }
   function pathLength(plan) { pathFor(plan); return routeMetricsCache.length; }
   function normalized(input) {
@@ -660,7 +831,11 @@
     if (!Number.isInteger(laps) || laps < 1 || laps > 100) throw new Error('圈数范围为 1–100');
     if (!Number.isInteger(paceVariationPercent) || paceVariationPercent < 0 || paceVariationPercent > 20) throw new Error('配速波动范围为 0%–20%');
     if (!Number.isInteger(routeOffsetMeters) || routeOffsetMeters < 0 || routeOffsetMeters > 10) throw new Error('路线偏移范围为 0–10 米');
-    const plan = { points: normalized(points), closed: $('closed').checked, paceSeconds, laps, paceVariationPercent, startDelaySeconds, routeOffsetMeters, geometryMode };
+    if (normalizedPointsVersion !== pointsVersion || !normalizedPointsCache) {
+      normalizedPointsCache = normalized(points);
+      normalizedPointsVersion = pointsVersion;
+    }
+    const plan = { points: normalizedPointsCache, closed: $('closed').checked, paceSeconds, laps, paceVariationPercent, startDelaySeconds, routeOffsetMeters, geometryMode };
     if (geometryMode === 'effective') plan.sourceOffsetMeters = sourceOffsetMeters;
     if (!plan.closed && laps !== 1) throw new Error('多圈运行需要开启闭合路线');
     if (allowDraft) return plan;
@@ -830,26 +1005,45 @@
     if (!realPositionFresh() || state.locating) return notify('请等待定位完成，使用两分钟内取得的真实位置。', true);
     if (points.length < 2) return notify('请先绘制或导入一条至少两个点的路线。', true);
     const previous = points, previousMode = geometryMode, previousSource = sourceOffsetMeters;
+    const beforeSnapshot = snapshotPoints();
     clearEffectiveGeometry(); points = points.map(p => p.slice());
     points[0] = [realPosition.latitude, realPosition.longitude];
+    bumpPoints();
     try { readPlan(); }
-    catch (e) { points = previous; geometryMode = previousMode; sourceOffsetMeters = previousSource; return notify('真实位置不能作为有效起点：' + e.message, true); }
+    catch (e) { points = previous; geometryMode = previousMode; sourceOffsetMeters = previousSource; bumpPoints(); return notify('真实位置不能作为有效起点：' + e.message, true); }
+    history.stack.push(beforeSnapshot);
+    if (history.stack.length > history.limit) history.stack.shift();
+    history.redo.length = 0;
     updatePlan(true, false); drawRoute(true);
     $('map-label').textContent = '路线首点已设为真实位置';
     notify('仅路线首点已替换为真实位置，其余路线点未移动；请检查路线后再开始。');
   }
 
-  let routeLine = null, lastDrawnKey = null, draggingIndex = -1, livePaintPending = false, redrawPending = false, canvasRenderer = null;
+  let routeLine = null, routeCasing = null, lastDrawnKey = null, draggingIndex = -1, livePaintPending = false, redrawPending = false, canvasRenderer = null;
   let aligningStart = false;
   let showWaypoints = false;
   const history = { stack: [], redo: [], limit: 100 };
-  function snapshotPoints() { return points.map(p => p.slice()); }
+  function snapshotPoints() {
+    return {
+      points: points.map(p => p.slice()),
+      geometryMode,
+      sourceOffsetMeters,
+      virtualStart: virtualStart ? { ...virtualStart } : null
+    };
+  }
   function pushHistory() {
     history.stack.push(snapshotPoints());
     if (history.stack.length > history.limit) history.stack.shift();
     history.redo.length = 0;
   }
-  function restorePoints(snapshot) { clearEffectiveGeometry(); points = snapshot.map(p => p.slice()); updatePlan(); }
+  function restorePoints(snapshot) {
+    points = snapshot.points.map(p => p.slice());
+    geometryMode = snapshot.geometryMode || 'raw';
+    sourceOffsetMeters = snapshot.geometryMode === 'effective' ? snapshot.sourceOffsetMeters : null;
+    virtualStart = snapshot.virtualStart ? { ...snapshot.virtualStart } : null;
+    bumpPoints();
+    updatePlan();
+  }
   function scheduleRedraw() {
     if (redrawPending) return;
     redrawPending = true;
@@ -877,19 +1071,22 @@
     } catch (e) { return notify(e.message, true); }
     const screen = toDisplay(clicked[0], clicked[1]);
     let bestIndex = -1, bestDistance = Infinity;
+    let prevDisplay = points.length ? toDisplay(points[0][0], points[0][1]) : null;
     for (let i = 0; i < points.length - 1; i++) {
-      const gap = segmentDistanceSquared(toDisplay(points[i][0], points[i][1]), toDisplay(points[i + 1][0], points[i + 1][1]), screen);
+      const nextDisplay = toDisplay(points[i + 1][0], points[i + 1][1]);
+      const gap = segmentDistanceSquared(prevDisplay, nextDisplay, screen);
       if (gap < bestDistance) { bestDistance = gap; bestIndex = i; }
+      prevDisplay = nextDisplay;
     }
     if (bestIndex < 0 || bestDistance > 0.0004) return;
     pushHistory();
-    clearEffectiveGeometry(); points.splice(bestIndex + 1, 0, clicked); updatePlan();
+    clearEffectiveGeometry(); points.splice(bestIndex + 1, 0, clicked); bumpPoints(); updatePlan();
     notify('已在路线中插入途经点 ' + (bestIndex + 2));
   }
   function deleteWaypoint(index) {
     if (!editable() || index < 0 || index >= points.length) return;
     pushHistory();
-    clearEffectiveGeometry(); points.splice(index, 1); updatePlan();
+    clearEffectiveGeometry(); points.splice(index, 1); bumpPoints(); updatePlan();
     notify('已删除途经点 ' + (index + 1));
   }
   function paintLiveRouteLine() {
@@ -900,7 +1097,11 @@
       if (!routeLine || !routeLine.setLatLngs) return;
       try {
         const path = pathFor({ points, closed: $('closed').checked, routeOffsetMeters: Number($('route-offset').value), geometryMode });
-        if (path.length > 1) routeLine.setLatLngs(path.map(p => toDisplay(p[0], p[1])));
+        if (path.length > 1) {
+          const display = path.map(p => toDisplay(p[0], p[1]));
+          if (routeCasing && routeCasing.setLatLngs) routeCasing.setLatLngs(display);
+          routeLine.setLatLngs(display);
+        }
       } catch (_) { /* keep the previous line while the dragged position is invalid. */ }
     };
     if (window.requestAnimationFrame) window.requestAnimationFrame(paint); else paint();
@@ -914,6 +1115,7 @@
     lastDrawnKey = path ? key : null;
     routeLayer.clearLayers();
     routeLine = null;
+    routeCasing = null;
     if (geometryError) {
       // Never leave markers on the map without their line: a "points but no
       // route" state makes base-map roads look like they cross the route.
@@ -934,7 +1136,7 @@
       // White casing under the teal line keeps the route readable on busy base maps.
       const casing = { color: '#ffffff', weight: 8, opacity: 0.85, interactive: false };
       if (options.renderer) casing.renderer = options.renderer;
-      L.polyline(display, casing).addTo(routeLayer);
+      routeCasing = L.polyline(display, casing).addTo(routeLayer);
       routeLine = L.polyline(display, options).addTo(routeLayer);
       if (routeLine.on) routeLine.on('click', onRouteLineClick);
     }
@@ -960,6 +1162,7 @@
           try {
             const data = toData(latlng.lat, latlng.wrap().lng);
             points[i] = normalized([[data[0], data[1]]])[0];
+            bumpPoints();
             paintLiveRouteLine();
           } catch (_) { /* keep the last valid position while dragging. */ }
         });
@@ -991,7 +1194,7 @@
     $('route-offset-value').textContent = routeOffset === 0 ? '已关闭偏离 · 完全贴合路线' : '拟人偏离 · 每圈不同 · 峰值约 ±' + routeOffset + ' 米';
     let valid = false;
     try {
-      const plan = readPlan(), baseTotal = pathLength(plan) * plan.laps;
+      const plan = readPlan(), baseTotal = routeMetricsCache.length * plan.laps;
       const total = baseTotal * deviationLengthFactor(plan.routeOffsetMeters);
       $('planned-distance').replaceChildren(document.createTextNode((total / 1000).toFixed(2) + ' '), Object.assign(document.createElement('small'), { textContent: 'km' }));
       $('planned-duration').textContent = (plan.paceVariationPercent > 0 ? '≈' : '') + formatTime(total * plan.paceSeconds / 1000);
@@ -1064,8 +1267,10 @@
       }
     }
     // Commit only after the complete plan and draft metadata have passed validation.
+    aligningStart = false;
     points = nextPoints; geometryMode = nextMode; sourceOffsetMeters = nextSourceOffset;
     virtualStart = nextVirtualStart; planningRoute = !!(draft && draft.planningRoute);
+    bumpPoints();
     history.stack.length = 0; history.redo.length = 0;
     $('closed').checked = closed;
     $('pace').value = paceText(pace);
@@ -1259,8 +1464,12 @@
     return previewState;
   }
   function poll() {
-    try { updateState(bridge ? JSON.parse(bridge.getState()) : previewTick()); }
-    catch (e) { notify('暂未取得定位服务状态：' + e.message, true); }
+    try {
+      const next = bridge
+        ? JSON.parse(typeof bridge.getRuntimeState === 'function' ? bridge.getRuntimeState() : bridge.getState())
+        : previewTick();
+      updateState(next);
+    } catch (e) { notify('暂未取得定位服务状态：' + e.message, true); }
   }
 
   if (window.L) {
@@ -1292,7 +1501,7 @@
       try {
         const data = toData(event.latlng.lat, event.latlng.wrap().lng);
         const next = normalized([[data[0], data[1]]])[0];
-        pushHistory(); clearEffectiveGeometry(); points.push(next); updatePlan();
+        pushHistory(); clearEffectiveGeometry(); points.push(next); bumpPoints(); updatePlan();
       } catch (e) { notify(e.message, true); }
     });
     map.on('dragend', () => { $('map-label').textContent = 'WGS84 · 手动选点'; });
@@ -1373,7 +1582,7 @@
   }
   $('undo').addEventListener('click', () => { if (!editable() || !history.stack.length) return; history.redo.push(snapshotPoints()); restorePoints(history.stack.pop()); });
   $('redo').addEventListener('click', () => { if (!editable() || !history.redo.length) return; history.stack.push(snapshotPoints()); restorePoints(history.redo.pop()); });
-  $('clear').addEventListener('click', () => { if (editable()) { pushHistory(); clearEffectiveGeometry(); points = []; updatePlan(); notify('路线已清空'); } });
+  $('clear').addEventListener('click', () => { if (editable()) { aligningStart = false; pushHistory(); clearEffectiveGeometry(); points = []; bumpPoints(); updatePlan(); notify('路线已清空'); } });
   $('move-route').addEventListener('click', () => {
     if (!editable() || !map || !points.length) return;
     let target;
@@ -1389,6 +1598,7 @@
     try { normalized(moved); } catch (e) { return notify('移动后超出坐标范围：' + e.message, true); }
     pushHistory();
     points = moved;
+    bumpPoints();
     if (virtualStart) virtualStart = { latitude: virtualStart.latitude + deltaLat, longitude: virtualStart.longitude + deltaLng };
     updatePlan();
     notify('路线已整体平移到当前地图中心，形状与长度不变');
@@ -1409,16 +1619,18 @@
     try { normalized(moved); } catch (e) { return notify('对齐后超出坐标范围：' + e.message, true); }
     pushHistory();
     points = moved;
+    bumpPoints();
     if (virtualStart) virtualStart = { latitude: virtualStart.latitude + deltaLat, longitude: virtualStart.longitude + deltaLng };
     updatePlan();
     notify('路线起点已锁定到你标记的位置，形状与长度不变');
   }
   $('sample').addEventListener('click', () => {
     if (!editable()) return;
+    aligningStart = false;
     const center = map ? map.getCenter() : { lat: 39.9928, lng: 116.389 };
     const origin = toData(center.lat, center.lng);
     pushHistory();
-    clearEffectiveGeometry(); points = trackOvalPoints(origin[0], origin[1]);
+    clearEffectiveGeometry(); points = trackOvalPoints(origin[0], origin[1]); bumpPoints();
     $('closed').checked = true;
     $('map-label').textContent = '跑道环线 · 请检查位置';
     updatePlan(); drawRoute(true); notify('已在当前地图中心生成 400 米标准跑道环线（两条直道+两个半圆弯），请检查位置后再开始。');
@@ -1453,14 +1665,19 @@
       const rows = $('coordinate-input').value.trim().split(/\r?\n/).filter(row => row.trim());
       if (rows.length < 2) throw new Error('请至少输入两个点');
       const next = normalized(rows.map(row => row.trim().split(/[,，\s]+/)));
-      pushHistory();
+      const beforeSnapshot = snapshotPoints();
       const previous = points, previousMode = geometryMode, previousSource = sourceOffsetMeters;
-      clearEffectiveGeometry(); points = next;
-      try { readPlan(); } catch (e) { points = previous; geometryMode = previousMode; sourceOffsetMeters = previousSource; throw e; }
+      clearEffectiveGeometry(); points = next; bumpPoints();
+      try { readPlan(); } catch (e) { points = previous; geometryMode = previousMode; sourceOffsetMeters = previousSource; bumpPoints(); throw e; }
+      history.stack.push(beforeSnapshot);
+      if (history.stack.length > history.limit) history.stack.shift();
+      history.redo.length = 0;
+      aligningStart = false;
       updatePlan(); drawRoute(true); $('map-label').textContent = 'WGS84 · 手动坐标路线'; closeDialog('coordinates-dialog');
     } catch (e) { $('coordinate-error').textContent = e.message; }
   });
   $('start').addEventListener('click', () => {
+    aligningStart = false;
     if (uiMode === 'fixed') {
       if (!fixedEditable()) return;
       try {
@@ -1555,17 +1772,64 @@
   }
   function limitGpxPoints(source, limit = 5000) {
     if (source.length <= limit) return source.map(point => point.slice());
-    // Distance-spaced existing samples retain exact first/last coordinates.
-    const cumulative = [0];
-    for (let i = 1; i < source.length; i++) cumulative.push(cumulative[i - 1] + distance(source[i - 1], source[i]));
-    const result = [source[0].slice()]; let previous = 0;
-    for (let i = 1; i < limit - 1; i++) {
-      const wanted = cumulative[cumulative.length - 1] * i / (limit - 1), latest = source.length - 1 - (limit - 1 - i);
-      let index = previous + 1;
-      while (index < latest && cumulative[index + 1] <= wanted) index++;
-      result.push(source[index].slice()); previous = index;
+    // Mirror GpxSampler.limitPoints: area + lengthLoss^2 priority queue so
+    // collinear out-and-back reversal tips survive browser GPX export too.
+    const n = source.length;
+    const prev = new Int32Array(n), next = new Int32Array(n), ver = new Int32Array(n), removed = new Uint8Array(n);
+    for (let i = 0; i < n; i++) { prev[i] = i - 1; next[i] = i + 1 < n ? i + 1 : -1; }
+    const heap = [];
+    const less = (a, b) => a.imp < b.imp || (a.imp === b.imp && a.idx < b.idx);
+    const pushHeap = item => {
+      let i = heap.length; heap.push(item);
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (!less(heap[i], heap[p])) break;
+        const t = heap[i]; heap[i] = heap[p]; heap[p] = t; i = p;
+      }
+    };
+    const popHeap = () => {
+      if (!heap.length) return null;
+      const top = heap[0], last = heap.pop();
+      if (heap.length) {
+        heap[0] = last;
+        let i = 0, len = heap.length;
+        while (true) {
+          let s = i, l = (i << 1) + 1, r = l + 1;
+          if (l < len && less(heap[l], heap[s])) s = l;
+          if (r < len && less(heap[r], heap[s])) s = r;
+          if (s === i) break;
+          const t = heap[i]; heap[i] = heap[s]; heap[s] = t; i = s;
+        }
+      }
+      return top;
+    };
+    const pushCandidate = idx => {
+      const v = ++ver[idx];
+      const cur = source[idx], p = source[prev[idx]], q = source[next[idx]];
+      const toPrev = distance(cur, p), toNext = distance(cur, q);
+      const bPrev = bearing(cur, p) * Math.PI / 180, bNext = bearing(cur, q) * Math.PI / 180;
+      const ax = toPrev * Math.sin(bPrev), ay = toPrev * Math.cos(bPrev);
+      const bx = toNext * Math.sin(bNext), by = toNext * Math.cos(bNext);
+      const area = Math.abs(ax * by - ay * bx) * 0.5;
+      const lengthLoss = Math.max(0, toPrev + toNext - distance(p, q));
+      pushHeap({ idx, ver: v, imp: area + lengthLoss * lengthLoss });
+    };
+    for (let i = 1; i < n - 1; i++) pushCandidate(i);
+    let count = n;
+    while (count > limit) {
+      const cand = popHeap();
+      if (!cand) break;
+      if (removed[cand.idx] || ver[cand.idx] !== cand.ver) continue;
+      removed[cand.idx] = 1;
+      count--;
+      const p = prev[cand.idx], q = next[cand.idx];
+      next[p] = q; prev[q] = p;
+      if (prev[p] >= 0) pushCandidate(p);
+      if (next[q] >= 0) pushCandidate(q);
     }
-    result.push(source[source.length - 1].slice()); return result;
+    const result = [];
+    for (let idx = 0; idx >= 0; idx = next[idx]) result.push(source[idx].slice());
+    return result;
   }
   function exportGpxText(plan) {
     const effective = pathFor(plan), exported = limitGpxPoints(effective), sourceOffset = plan.geometryMode === 'effective' ? plan.sourceOffsetMeters : plan.routeOffsetMeters;
@@ -1616,8 +1880,9 @@
         const metadata = event.geometry === undefined ? null : effectiveMetadata(event.geometry);
         if (metadata && metadata.closed && distance(next[0], next[next.length - 1]) > ROUTE_POINT_EPSILON_METERS) throw new Error('闭合有效轨迹缺少闭合点');
         if (metadata && metadata.sourcePointCount !== undefined && metadata.sourcePointCount < next.length) throw new Error('RouteLab 原始点数标记无效');
+        const beforeSnapshot = snapshotPoints();
         const previous = { points, geometryMode, sourceOffsetMeters, closed:$('closed').checked, laps:$('laps').value, offset:$('route-offset').value };
-        points = next; clearEffectiveGeometry();
+        points = next; clearEffectiveGeometry(); bumpPoints();
         if (metadata) {
           geometryMode = 'effective'; sourceOffsetMeters = metadata.sourceOffsetMeters;
           $('closed').checked = metadata.closed; $('route-offset').value = String(metadata.sourceOffsetMeters);
@@ -1625,8 +1890,14 @@
         }
         try { readPlan(); } catch (e) {
           points = previous.points; geometryMode = previous.geometryMode; sourceOffsetMeters = previous.sourceOffsetMeters;
-          $('closed').checked = previous.closed; $('laps').value = previous.laps; $('route-offset').value = previous.offset; throw e;
+          $('closed').checked = previous.closed; $('laps').value = previous.laps; $('route-offset').value = previous.offset; bumpPoints(); throw e;
         }
+        if (previous.points.length) {
+          history.stack.push(beforeSnapshot);
+          if (history.stack.length > history.limit) history.stack.shift();
+          history.redo.length = 0;
+        }
+        aligningStart = false;
         updatePlan(); drawRoute(true); $('map-label').textContent = 'WGS84 · 已导入 GPX';
         notify('已导入 ' + points.length + ' 个路线点' + (metadata ? '，保留有效轨迹，不再圆角或增加偏移。' : '，将按当前设置圆角并增加偏移，请检查连接线。'));
       } else if (event.type === 'error') {

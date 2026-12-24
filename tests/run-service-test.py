@@ -121,9 +121,9 @@ public class Notification {
 public class NotificationChannel { public NotificationChannel(String id,String title,int level){} public void setDescription(String s){} public void setShowBadge(boolean b){} }''',
 'android/app/NotificationManager.java': '''package android.app;
 public class NotificationManager {
- public static final int IMPORTANCE_LOW=2; public Notification last;
+ public static final int IMPORTANCE_LOW=2; public Notification last; public int notifyCount;
  public void createNotificationChannel(NotificationChannel c){}
- public void notify(int id,Notification n){last=n;}
+ public void notify(int id,Notification n){last=n;notifyCount++;}
 }''',
 'android/app/PendingIntent.java': '''package android.app;
 import android.content.*;
@@ -272,6 +272,6 @@ with tempfile.TemporaryDirectory(prefix='route-lab-service-test-') as directory:
     files.extend(app / name for name in ('RouteEngine.java', 'AppPlan.java', 'PaceProfile.java', 'FixedPosition.java', 'MockLocationService.java', 'RouteStateProvider.java'))
     files.append(ROOT / 'tests/MockLocationServiceTest.java')
     files.append(ROOT / 'tests/RouteStateProviderTest.java')
-    subprocess.run(['javac', '--release', '8', '-encoding', 'UTF-8', '-classpath', str(JSON), '-d', str(work / 'classes'), *map(str, files)], check=True)
-    subprocess.run(['java', '-cp', str(work / 'classes') + os.pathsep + str(JSON), 'dev.dsh.routelab.MockLocationServiceTest'], check=True)
-    subprocess.run(['java', '-cp', str(work / 'classes') + os.pathsep + str(JSON), 'dev.dsh.routelab.RouteStateProviderTest'], check=True)
+    subprocess.run(['javac', '-J-Duser.language=en', '-Xlint:-options', '--release', '8', '-encoding', 'UTF-8', '-classpath', str(JSON), '-d', str(work / 'classes'), *map(str, files)], check=True)
+    subprocess.run(['java', '-Dfile.encoding=UTF-8', '-cp', str(work / 'classes') + os.pathsep + str(JSON), 'dev.dsh.routelab.MockLocationServiceTest'], check=True)
+    subprocess.run(['java', '-Dfile.encoding=UTF-8', '-cp', str(work / 'classes') + os.pathsep + str(JSON), 'dev.dsh.routelab.RouteStateProviderTest'], check=True)
